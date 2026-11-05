@@ -180,19 +180,24 @@ export function parseExcelToTransactions(file: File): Promise<Transaction[]> {
           const montoUsd =
             montoUsdDelExcel !== 0 ? montoUsdDelExcel : calcularMontoUsd(moneda, monto, tasa);
           const fecha = fechaDelExcel(r.Fecha ?? r.fecha);
+          // La base no acepta montos negativos (regla transactions_monto_no_negativo).
+          // Criterio de la escuela (Said, 2026-11-04): un monto negativo es
+          // siempre un EGRESO, se escribe positivo.
+          let tipo: "Ingreso" | "Gasto" =
+            String(r.Tipo || r.tipo || "Ingreso") === "Gasto" ? "Gasto" : "Ingreso";
+          if (monto < 0 || montoUsd < 0) tipo = "Gasto";
           return {
             id: nuevoId(),
             fecha,
             mes: String(r.Mes || r.mes || "") || mesDeFecha(fecha),
-            tipo: (String(r.Tipo || r.tipo || "Ingreso") === "Gasto" ? "Gasto" : "Ingreso") as
-              "Ingreso" | "Gasto",
+            tipo,
             categoria: String(r.Categoria || r.Categoría || r.categoria || ""),
             descripcion: String(r.Descripcion || r.Descripción || r.descripcion || ""),
             mensualidad: String(r.Mensualidad || r.mensualidad || ""),
             moneda,
-            monto,
+            monto: Math.abs(monto),
             tasa,
-            montoUsd,
+            montoUsd: Math.abs(montoUsd),
             banco: String(r.Banco || r.banco || ""),
             // "Verificar" es el nombre que trae el Excel consolidado hecho
             // fuera de la app; "Revisar" es el que escribe la propia app al

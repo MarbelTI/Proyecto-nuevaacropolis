@@ -298,6 +298,11 @@ export function useTransactions(rol?: string): {
   /** Movimientos que este equipo tenía guardados y que no están en la nube. */
   huerfanasLocales: Transaction[];
   resolverHuerfanas: (subir: boolean) => void;
+  /** Importación que reemplaza meses: guarda lo nuevo y, solo si salió bien, borra lo viejo. */
+  reemplazarConNuevas: (
+    rows: Omit<Transaction, "id">[],
+    idsViejos: Set<string>,
+  ) => Promise<boolean>;
 } {
   const sesionId = useSesionId();
   const [list, setList] = useState<Transaction[]>([]);
@@ -373,11 +378,12 @@ export function useTransactions(rol?: string): {
   });
 
   /** Ejecuta una escritura; si falla, avisa y vuelve a mostrar lo que hay en la nube. */
-  const escribir = async (accion: (token: string) => Promise<string | null>) => {
+  /** Devuelve true si se guardó. */
+  const escribir = async (accion: (token: string) => Promise<string | null>): Promise<boolean> => {
     if (!escribe) {
       toast.error("Tu rol solo puede ver las transacciones.");
       await recargar();
-      return;
+      return false;
     }
     enVuelo.current++;
     try {
@@ -388,7 +394,9 @@ export function useTransactions(rol?: string): {
           duration: 8000,
         });
         await recargar();
+        return false;
       }
+      return true;
     } finally {
       enVuelo.current--;
     }
@@ -398,7 +406,14 @@ export function useTransactions(rol?: string): {
     escribir(async (accessToken) => {
       if (!filas.length) return null;
       const r = await syncTransactionsToSupabase({ data: { transactions: filas, accessToken } });
-      if (!r.ok) return r.error ?? "error";
+      if (!r.ok) {
+        // Se sube en tandas de 500: si falló una tanda, las anteriores ya
+        // entraron. Se quitan para que no quede una carga a medias.
+        await eliminarTransaccionesEnNube({
+          data: { ids: filas.map((t) => t.id), accessToken },
+        }).catch(() => null);
+        return r.error ?? "error";
+      }
       Object.assign(meta.current, r.updatedAt ?? {});
       return null;
     });
@@ -509,6 +524,20 @@ export function useTransactions(rol?: string): {
     },
     cargandoDeNube,
     huerfanasLocales: huerfanas,
+    reemplazarConNuevas: async (rows, idsViejos) => {
+      // PRIMERO se guarda lo nuevo y SOLO si entró completo se borra lo viejo.
+      // Al revés (como estaba), un error al guardar dejaba los meses vacíos.
+      const base = listRef.current;
+      const nuevas = conOrdenNuevo(
+        base.filter((t) => !idsViejos.has(t.id)),
+        rows.map((r) => ({ ...r, id: nuevoId() })),
+      );
+      const ok = await guardarFilas(nuevas);
+      if (!ok) return false;
+      await borrarFilas([...idsViejos]);
+      await recargar();
+      return true;
+    },
     resolverHuerfanas: (subir) => {
       const filas = huerfanas;
       setHuerfanas([]);

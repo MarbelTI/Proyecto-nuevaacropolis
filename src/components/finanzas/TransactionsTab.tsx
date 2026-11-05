@@ -1187,8 +1187,21 @@ export function TransactionsTab({
                         `CANCELAR = no reemplazar.`,
                     )
                   ) {
-                    tx.removeMany(new Set(existentes.map((t) => t.id)));
-                    for (const t of existentes) enviarAPapelera(t, "rango");
+                    // Primero entra lo nuevo; lo viejo se borra solo si eso salió bien.
+                    const ok = await tx.reemplazarConNuevas(
+                      r.rows,
+                      new Set(existentes.map((t) => t.id)),
+                    );
+                    if (ok) {
+                      for (const t of existentes) void enviarAPapelera(t, "rango");
+                      toast.success(
+                        `${r.rows.length} transacciones importadas; ${existentes.length} anteriores pasaron a la papelera`,
+                      );
+                    } else {
+                      toast.error("No se importó nada y no se borró nada.");
+                    }
+                    e.target.value = "";
+                    return;
                   } else if (
                     !confirm(
                       `¿Agregar los ${r.rows.length} movimientos SIN borrar los ${existentes.length} que ya hay? Pueden quedar repetidos.`,
