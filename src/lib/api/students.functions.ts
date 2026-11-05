@@ -131,6 +131,25 @@ export const syncStudentsToSupabase = createServerFn({ method: "POST" })
     return { ok: true, count: mapped.length };
   });
 
+/** Elimina alumnos por id (cuando se quitan de la lista en Solvencias o en la ficha). */
+export const eliminarAlumnosEnNube = createServerFn({ method: "POST" })
+  .inputValidator(z.object({ ids: z.array(z.string()), accessToken: accessTokenField }))
+  .handler(async ({ data }) => {
+    const session = await getSessionUser(data.accessToken);
+    if (!session || !canManageStudents(session.role)) {
+      return { ok: false, error: "No autorizado" };
+    }
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return { ok: false, error: "Supabase not configured" };
+    const { createClient } = await import("@supabase/supabase-js");
+    const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      global: { headers: { Authorization: `Bearer ${data.accessToken}` } },
+    });
+    const { error } = await supabase.from("students").delete().in("id", data.ids);
+    if (error) return { ok: false, error: error.message };
+    await registrarActividad(supabase, session, "alumnos:eliminar", `${data.ids.length} filas`);
+    return { ok: true };
+  });
+
 export const loadStudentsFromSupabase = createServerFn({ method: "POST" })
   .inputValidator(
     z.object({

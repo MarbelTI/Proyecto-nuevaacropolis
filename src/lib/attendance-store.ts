@@ -1,4 +1,4 @@
-import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { useState, type Dispatch, type SetStateAction } from "react";
 import * as XLSX from "xlsx";
 
 const K_ASIST = "sisfia_asistencias_v1";
@@ -86,46 +86,34 @@ export function generateFechas(diaSemana: string, year: number): string[] {
   return dates;
 }
 
+// En memoria: la fuente es la nube (ver asistencias-nube.ts). Ya no se
+// guarda en el navegador.
 export function useAulasMeta(): [AulaMeta[], Dispatch<SetStateAction<AulaMeta[]>>] {
-  const [items, setItems] = useState<AulaMeta[]>(() => load<AulaMeta[]>(K_AULAS, []));
-  useEffect(() => {
-    save(K_AULAS, items);
-  }, [items]);
-  return [items, setItems];
+  return useState<AulaMeta[]>([]);
 }
 
+// En memoria: la fuente es la nube (ver asistencias-nube.ts). Ya no se
+// guarda en el navegador.
 export function useAttendance(): [
   AttendanceRecord[],
   Dispatch<SetStateAction<AttendanceRecord[]>>,
 ] {
-  const [items, setItems] = useState<AttendanceRecord[]>(() =>
-    load<AttendanceRecord[]>(K_ASIST, []),
-  );
-  useEffect(() => {
-    save(K_ASIST, items);
-  }, [items]);
-  return [items, setItems];
+  return useState<AttendanceRecord[]>([]);
 }
 
+// En memoria: la fuente es la nube (ver asistencias-nube.ts). Ya no se
+// guarda en el navegador.
 export function useReflexionesMeta(): [ReflexionMeta[], Dispatch<SetStateAction<ReflexionMeta[]>>] {
-  const [items, setItems] = useState<ReflexionMeta[]>(() => load<ReflexionMeta[]>(K_REF_META, []));
-  useEffect(() => {
-    save(K_REF_META, items);
-  }, [items]);
-  return [items, setItems];
+  return useState<ReflexionMeta[]>([]);
 }
 
+// En memoria: la fuente es la nube (ver asistencias-nube.ts). Ya no se
+// guarda en el navegador.
 export function useReflexionAsistencia(): [
   ReflexionAsistencia[],
   Dispatch<SetStateAction<ReflexionAsistencia[]>>,
 ] {
-  const [items, setItems] = useState<ReflexionAsistencia[]>(() =>
-    load<ReflexionAsistencia[]>(K_REF_ASIST, []),
-  );
-  useEffect(() => {
-    save(K_REF_ASIST, items);
-  }, [items]);
-  return [items, setItems];
+  return useState<ReflexionAsistencia[]>([]);
 }
 
 export function importFromExcel(file: File): Promise<{

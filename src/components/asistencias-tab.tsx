@@ -35,10 +35,7 @@ import {
   type ReflexionAsistencia,
   generateFechas,
   importFromExcel,
-  useReflexionesMeta,
-  useReflexionAsistencia,
 } from "@/lib/attendance-store";
-import { AsistenciasSync } from "@/components/asistencias-sync";
 import { FichaParticipante } from "@/components/ficha-participante";
 import { useEstaEnLinea } from "@/lib/conexion";
 import type { Student, Transaction } from "@/lib/lists-store";
@@ -146,6 +143,10 @@ export default function AsistenciasTab({
   setAulasMeta,
   records,
   setRecords,
+  reflexionesMeta,
+  setReflexionesMeta,
+  reflexionAsistencia,
+  setReflexionAsistencia,
   user,
   students = [],
   tx = [],
@@ -154,6 +155,10 @@ export default function AsistenciasTab({
   setAulasMeta: Dispatch<SetStateAction<AulaMeta[]>>;
   records: AttendanceRecord[];
   setRecords: Dispatch<SetStateAction<AttendanceRecord[]>>;
+  reflexionesMeta: ReflexionMeta[];
+  setReflexionesMeta: Dispatch<SetStateAction<ReflexionMeta[]>>;
+  reflexionAsistencia: ReflexionAsistencia[];
+  setReflexionAsistencia: Dispatch<SetStateAction<ReflexionAsistencia[]>>;
   user: UserPerms;
   /** Para la ficha del participante, que cruza asistencia con pagos y datos. */
   students?: Student[];
@@ -163,8 +168,6 @@ export default function AsistenciasTab({
   const [importing, setImporting] = useState(false);
   const [semestre, setSemestre] = useState<1 | 2>(1);
 
-  const [reflexionesMeta, setReflexionesMeta] = useReflexionesMeta();
-  const [reflexionAsistencia, setReflexionAsistencia] = useReflexionAsistencia();
   const [refDialogOpen, setRefDialogOpen] = useState(false);
   const [refTitulo, setRefTitulo] = useState("");
   const [refFecha, setRefFecha] = useState(new Date().toISOString().slice(0, 10));
@@ -210,7 +213,6 @@ export default function AsistenciasTab({
         setRecords(result.records);
         setReflexionesMeta(result.reflexionesMeta);
         setReflexionAsistencia(result.reflexionAsistencia);
-        localStorage.setItem("sisfia_asist_imported", "1");
         toast.success(
           `Importadas ${result.aulas.length} aulas, ${result.records.length} registros, ${result.reflexionesMeta.length} reflexiones`,
         );
@@ -841,47 +843,12 @@ export default function AsistenciasTab({
           <h3 className="font-semibold">Seleccionar archivo Excel</h3>
           <p className="mt-1 text-xs text-muted-foreground">2026 Asistencia Nueva Acropolis.xlsx</p>
         </label>
-        {/*
-          Quien entra desde otro equipo no tiene nada importado y caería aquí
-          sin salida: el Excel lo tiene una sola persona. Por eso la puerta a
-          la nube también está en esta pantalla, no solo dentro del módulo.
-        */}
-        <div className="mt-4 flex items-center gap-3 border-t pt-4">
-          <span className="text-xs text-muted-foreground">
-            ¿Alguien ya las cargó? Tráelas desde la nube en vez de importar.
-          </span>
-          <div className="ml-auto">
-            <AsistenciasSync
-              aulasMeta={aulasMeta}
-              setAulasMeta={setAulasMeta}
-              records={records}
-              setRecords={setRecords}
-              reflexionesMeta={reflexionesMeta}
-              setReflexionesMeta={setReflexionesMeta}
-              reflexionAsistencia={reflexionAsistencia}
-              setReflexionAsistencia={setReflexionAsistencia}
-              role={user.role}
-              soloCargar
-            />
-          </div>
-        </div>
       </Card>
     );
   }
 
   return (
     <div className="space-y-4">
-      <AsistenciasSync
-        aulasMeta={aulasMeta}
-        setAulasMeta={setAulasMeta}
-        records={records}
-        setRecords={setRecords}
-        reflexionesMeta={reflexionesMeta}
-        setReflexionesMeta={setReflexionesMeta}
-        reflexionAsistencia={reflexionAsistencia}
-        setReflexionAsistencia={setReflexionAsistencia}
-        role={user.role}
-      />
       <div className="flex flex-wrap items-center gap-3">
         <Select value={selectedAula} onValueChange={setSelectedAula}>
           <SelectTrigger className="w-48">

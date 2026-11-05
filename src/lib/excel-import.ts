@@ -13,12 +13,7 @@ import { nuevoId } from "./utils";
  * movimientos en bolívares se importaba como si fuera en dólares.
  */
 function normalizeMonedaImport(raw: string): "USD" | "Bolívares" | "Pesos" {
-  const norm = raw
-    .toString()
-    .trim()
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[̀-ͯ]/g, "");
+  const norm = raw.toString().trim().toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
   if (norm.startsWith("bolivar") || norm === "bs" || norm === "ves") return "Bolívares";
   if (norm.startsWith("peso") || norm === "cop") return "Pesos";
   return "USD";
@@ -33,6 +28,50 @@ function txFechaToIso(fecha: string): string | null {
   let yy = a ?? anioVenezuela();
   if (yy.length === 2) yy = "20" + yy;
   return `${yy}-${mm}-${dd}`;
+}
+
+/**
+ * La fecha de una fila del Excel, siempre como dd/mm/yyyy.
+ *
+ * Una celda con formato de fecha llega como NÚMERO de serie de Excel (45900),
+ * no como texto. Antes se hacía String(45900) y la transacción quedaba con
+ * fecha "45900": no caía en ningún mes y desaparecía de todos los informes.
+ * Es lo que pasaba con los Excel armados fuera de la app.
+ */
+function fechaDelExcel(v: unknown): string {
+  if (typeof v === "number" && isFinite(v) && v > 0) {
+    const d = new Date(Math.round((v - 25569) * 86400 * 1000));
+    const iso = d.toISOString().slice(0, 10); // en UTC, igual que excelSerialToIso
+    return `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
+  }
+  const s = String(v ?? "").trim();
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[3]}/${iso[2]}/${iso[1]}`;
+  const m = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/);
+  if (m) {
+    const [, d = "", mo = "", a = ""] = m;
+    return `${d.padStart(2, "0")}/${mo.padStart(2, "0")}/${a.length === 2 ? "20" + a : a}`;
+  }
+  return s;
+}
+
+const MESES_ES = [
+  "Enero",
+  "Febrero",
+  "Marzo",
+  "Abril",
+  "Mayo",
+  "Junio",
+  "Julio",
+  "Agosto",
+  "Septiembre",
+  "Octubre",
+  "Noviembre",
+  "Diciembre",
+];
+function mesDeFecha(fecha: string): string {
+  const mm = Number(fecha.split("/")[1]);
+  return MESES_ES[mm - 1] ?? "";
 }
 
 export type RellenoTasas = {
@@ -136,12 +175,15 @@ export function parseExcelToTransactions(file: File): Promise<Transaction[]> {
           // la moneda/monto/tasa de la misma fila en vez de dejarlo en 0 — antes
           // un hueco en esa sola columna hacía que el total quedara en $0.00
           // aunque el resto de la fila estuviera completo.
+          // Distinto de cero, no "mayor que cero": un reintegro o un ajuste
+          // negativo trae su monto en USD negativo y hay que respetarlo.
           const montoUsd =
-            montoUsdDelExcel > 0 ? montoUsdDelExcel : calcularMontoUsd(moneda, monto, tasa);
+            montoUsdDelExcel !== 0 ? montoUsdDelExcel : calcularMontoUsd(moneda, monto, tasa);
+          const fecha = fechaDelExcel(r.Fecha ?? r.fecha);
           return {
             id: nuevoId(),
-            fecha: String(r.Fecha || r.fecha || ""),
-            mes: String(r.Mes || r.mes || ""),
+            fecha,
+            mes: String(r.Mes || r.mes || "") || mesDeFecha(fecha),
             tipo: (String(r.Tipo || r.tipo || "Ingreso") === "Gasto" ? "Gasto" : "Ingreso") as
               "Ingreso" | "Gasto",
             categoria: String(r.Categoria || r.Categoría || r.categoria || ""),

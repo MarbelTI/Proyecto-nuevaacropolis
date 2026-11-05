@@ -12,7 +12,13 @@ import {
   useTransactions,
   type BcvRates,
 } from "@/lib/lists-store";
-import { useAulasMeta, useAttendance } from "@/lib/attendance-store";
+import {
+  useAulasMeta,
+  useAttendance,
+  useReflexionesMeta,
+  useReflexionAsistencia,
+} from "@/lib/attendance-store";
+import { useAsistenciasEnNube } from "@/lib/asistencias-nube";
 import { NOMBRE_APP, SUBTITULO, TITULO_PAGINA, DESCRIPCION } from "@/lib/branding";
 import AsistenciasTab from "@/components/asistencias-tab";
 import { OcrTab, type PreviewItem } from "@/components/finanzas/OcrTab";
@@ -23,7 +29,6 @@ import { AnalisisTab } from "@/components/finanzas/AnalisisTab";
 import { DashboardTab } from "@/components/finanzas/DashboardTab";
 import { TasasBcvTab } from "@/components/finanzas/TasasBcvTab";
 import SolvenciasTab from "@/components/finanzas/SolvenciasTab";
-import { SupabaseSync } from "@/components/finanzas/SupabaseSync";
 import { PrestamosTab } from "@/components/finanzas/PrestamosTab";
 import { TransactionEditDialog } from "@/components/finanzas/TransactionEditDialog";
 import { AuthDialog, useAuth } from "@/components/finanzas/AuthDialog";
@@ -118,9 +123,6 @@ function Index() {
   const [aulas, setAulas] = useEditableAulas();
   const [waLogOpen, setWaLogOpen] = useState(false);
   const [waLogKey, setWaLogKey] = useState(0);
-  const [students, setStudents] = useEditableStudents();
-  const transactions = useTransactions();
-  const bcv = useBcvRates();
   const [headerDate, setHeaderDate] = useState<string>(todayIso());
   const [headerLoading, setHeaderLoading] = useState(false);
   const [headerFetchFailed, setHeaderFetchFailed] = useState(false);
@@ -155,8 +157,25 @@ function Index() {
   } = useAuth();
   const [authDialogOpen, setAuthDialogOpen] = useState(false);
   const [finanzasAbierto, setFinanzasAbierto] = useState(true);
+  // Todo esto se lee y se escribe directo en Supabase (ver src/lib/nube.ts).
+  const [students, setStudents] = useEditableStudents(auth.role);
+  const transactions = useTransactions(auth.role);
+  const bcv = useBcvRates(auth.role);
   const [aulasMeta, setAulasMeta] = useAulasMeta();
   const [attRecords, setAttRecords] = useAttendance();
+  const [reflexionesMeta, setReflexionesMeta] = useReflexionesMeta();
+  const [reflexionAsistencia, setReflexionAsistencia] = useReflexionAsistencia();
+  useAsistenciasEnNube({
+    rol: auth.role,
+    aulas: aulasMeta,
+    setAulas: setAulasMeta,
+    records: attRecords,
+    setRecords: setAttRecords,
+    reflexionesMeta,
+    setReflexionesMeta,
+    reflexionAsistencia,
+    setReflexionAsistencia,
+  });
 
   useEffect(() => {
     if (!authLoading && !auth.profile) setAuthDialogOpen(true);
@@ -244,8 +263,8 @@ function Index() {
         <div className="sticky top-0 z-50 flex flex-wrap items-center justify-center gap-2 bg-amber-500 px-4 py-2 text-center text-sm font-medium text-amber-950">
           <WifiOff className="h-4 w-4 shrink-0" />
           <span>
-            Sin conexión a internet. Puedes consultar todo, pero no registrar ni modificar: lo que
-            escribieras ahora no se guardaría en la nube y se perdería.
+            Sin conexión a internet. Lo que ves es lo último que se bajó de la nube; no se puede
+            registrar ni modificar hasta que vuelva la conexión.
           </span>
         </div>
       )}
@@ -505,13 +524,6 @@ function Index() {
                   <CalendarCheck className={NAV_ICON} /> Escolásticas
                 </TabsTrigger>
               )}
-              {/* Copiar la base entera va aparte y solo para la administradora:
-                  "Cargar desde nube" reemplaza lo que haya en este equipo. */}
-              {auth.role === "super_admin" && (
-                <TabsTrigger value="nube" className={NAV_ITEM}>
-                  <Cloud className={NAV_ICON} /> Copia en la nube
-                </TabsTrigger>
-              )}
             </TabsList>
 
             <div className="min-w-0 flex-1">
@@ -616,43 +628,6 @@ function Index() {
                 <TasasBcvTab bcv={bcv} />
               </TabsContent>
 
-              <TabsContent value="nube" className="space-y-4">
-                <Card className="p-6">
-                  <h2 className="mb-1 flex items-center gap-2 text-lg font-semibold">
-                    <Cloud className="h-5 w-5" /> Copia en la nube
-                  </h2>
-                  <p className="mb-4 text-sm text-muted-foreground">
-                    Hoy los datos viven en <b>este navegador y esta computadora</b>. Si se borra el
-                    historial o se daña el equipo, se pierden. Aquí se copian a Supabase, que es la
-                    base de datos en internet.
-                  </p>
-                  <div className="mb-4 grid gap-3 sm:grid-cols-2">
-                    <div className="rounded-lg border p-3">
-                      <p className="mb-1 text-sm font-medium">⬆️ Subir a nube</p>
-                      <p className="text-xs text-muted-foreground">
-                        Guarda en internet lo que tienes en esta computadora: transacciones, tasas y
-                        alumnos. Es la copia de seguridad. No borra nada.
-                      </p>
-                    </div>
-                    <div className="rounded-lg border border-destructive/40 p-3">
-                      <p className="mb-1 text-sm font-medium text-destructive">
-                        ⬇️ Cargar desde nube
-                      </p>
-                      <p className="text-xs text-muted-foreground">
-                        Al revés: trae lo que hay en internet y <b>reemplaza</b> lo de esta
-                        computadora. Úsalo solo al empezar en un equipo nuevo. Si tienes cambios sin
-                        subir, se pierden. Te pide confirmación antes.
-                      </p>
-                    </div>
-                  </div>
-                  <SupabaseSync
-                    transactions={transactions}
-                    bcvRates={bcv}
-                    students={{ list: students, setAll: setStudents }}
-                  />
-                </Card>
-              </TabsContent>
-
               <TabsContent value="solvencias">
                 <SolvenciasTab
                   students={students}
@@ -675,6 +650,10 @@ function Index() {
                     setAulasMeta={setAulasMeta}
                     records={attRecords}
                     setRecords={setAttRecords}
+                    reflexionesMeta={reflexionesMeta}
+                    setReflexionesMeta={setReflexionesMeta}
+                    reflexionAsistencia={reflexionAsistencia}
+                    setReflexionAsistencia={setReflexionAsistencia}
                     user={userInfo}
                     students={students}
                     tx={transactions.list}

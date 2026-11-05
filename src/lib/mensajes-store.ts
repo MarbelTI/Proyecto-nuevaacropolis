@@ -1,5 +1,4 @@
-import { useEffect, useState } from "react";
-import { guardarLocal } from "./utils";
+import { useConfigNube } from "./config-store";
 
 /**
  * Plantillas de los mensajes de WhatsApp.
@@ -80,38 +79,12 @@ function completar(guardado: Partial<Plantillas> | null): Plantillas {
   return { pago: unir("pago"), deuda: unir("deuda"), alDia: unir("alDia"), clase: unir("clase") };
 }
 
+/** Plantillas compartidas: las edita finanzas en Settings y las ven todos. */
 export function usePlantillas(): [Plantillas, (next: Plantillas) => void] {
-  const [plantillas, setPlantillas] = useState<Plantillas>(PLANTILLAS_POR_DEFECTO);
-
-  // Se lee tras el primer render: en el servidor no hay localStorage, y leerlo
-  // durante el render haría que lo pintado en el servidor y en el navegador no
-  // coincidan.
-  useEffect(() => {
-    try {
-      const raw = localStorage.getItem(K_MENSAJES);
-      setPlantillas(completar(raw ? JSON.parse(raw) : null));
-    } catch {
-      setPlantillas(PLANTILLAS_POR_DEFECTO);
-    }
-  }, []);
-
-  const guardar = (next: Plantillas) => {
-    setPlantillas(next);
-    guardarLocal(K_MENSAJES, next);
-  };
-
-  return [plantillas, guardar];
-}
-
-/** Lectura suelta, para donde no conviene un hook. */
-export function leerPlantillas(): Plantillas {
-  if (typeof window === "undefined") return PLANTILLAS_POR_DEFECTO;
-  try {
-    const raw = localStorage.getItem(K_MENSAJES);
-    return completar(raw ? JSON.parse(raw) : null);
-  } catch {
-    return PLANTILLAS_POR_DEFECTO;
-  }
+  return useConfigNube<Plantillas>("plantillas_whatsapp", PLANTILLAS_POR_DEFECTO, {
+    legado: K_MENSAJES,
+    normalizar: (v) => completar(v as Partial<Plantillas>),
+  });
 }
 
 /**

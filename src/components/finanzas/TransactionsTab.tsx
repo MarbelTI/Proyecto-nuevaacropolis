@@ -1049,23 +1049,33 @@ export function TransactionsTab({
           Cargando transacciones desde la nube...
         </div>
       )}
-      {tx.pendientesDeSubir > 0 && (
-        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-400">
+      {/*
+        Movimientos que este equipo tenía guardados de antes (cuando los datos
+        vivían en el navegador) y que no están en la nube. Aparece una sola vez:
+        quien lo ve decide si eran trabajo que nunca se subió o algo que otra
+        persona ya borró a propósito.
+      */}
+      {tx.huerfanasLocales.length > 0 && !readOnly && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-300">
           <CloudOff className="h-3.5 w-3.5 shrink-0" />
-          {tx.pendientesDeSubir === 1
-            ? "Hay 1 cambio que no se pudo compartir con la nube todavía."
-            : `Hay ${tx.pendientesDeSubir} cambios que no se pudieron compartir con la nube todavía.`}{" "}
-          Usa "Subir a nube" en "Copia en la nube" cuando tengas conexión.
-        </div>
-      )}
-      {tx.conflictosSinGuardar > 0 && (
-        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-400">
-          <CloudOff className="h-3.5 w-3.5 shrink-0" />
-          {tx.conflictosSinGuardar === 1
-            ? "1 cambio no se guardó porque alguien más modificó esa misma fila primero."
-            : `${tx.conflictosSinGuardar} cambios no se guardaron porque alguien más modificó esas mismas filas primero.`}{" "}
-          Recarga la página para ver la versión más reciente y repite el cambio — "Subir a nube"
-          NO sirve para esto, pisaría lo que la otra persona ya guardó.
+          <span>
+            Este equipo tiene {tx.huerfanasLocales.length} movimiento(s) de antes que no están en la
+            nube (del {tx.huerfanasLocales[0]?.fecha} en adelante). ¿Eran tuyos y nunca se subieron?
+          </span>
+          <Button size="sm" variant="outline" className="h-7" onClick={() => tx.resolverHuerfanas(true)}>
+            Subirlos
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7"
+            onClick={() => {
+              if (confirm("Se descartan de este equipo. La nube no cambia. ¿Continuar?"))
+                tx.resolverHuerfanas(false);
+            }}
+          >
+            Descartar
+          </Button>
         </div>
       )}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -1158,6 +1168,36 @@ export function TransactionsTab({
                 // Completa la tasa de los movimientos en Bs/Pesos que vengan
                 // sin ella, usando el histórico de tasas BCV ya cargado.
                 const r = rellenarTasasFaltantes(mapped, bcvRates);
+                // Meses que trae el archivo (por la fecha del movimiento). Si
+                // ya hay algo cargado en esos meses, se ofrece reemplazarlo:
+                // así un mes reimportado no queda duplicado.
+                const mesDe = (f: string) => {
+                  const [, mm, yy] = f.split("/");
+                  return yy && mm ? `${yy}-${mm}` : "";
+                };
+                const meses = new Set(r.rows.map((t) => mesDe(t.fecha)).filter(Boolean));
+                const existentes = tx.list.filter((t) => meses.has(mesDe(t.fecha)));
+                if (existentes.length) {
+                  const lista = [...meses].sort().join(", ");
+                  if (
+                    confirm(
+                      `El archivo trae ${r.rows.length} movimientos de: ${lista}.\n\n` +
+                        `En esos meses ya hay ${existentes.length} movimientos en la nube.\n\n` +
+                        `ACEPTAR = REEMPLAZARLOS (los actuales van a la papelera y quedan solo los del archivo).\n` +
+                        `CANCELAR = no reemplazar.`,
+                    )
+                  ) {
+                    tx.removeMany(new Set(existentes.map((t) => t.id)));
+                    for (const t of existentes) enviarAPapelera(t, "rango");
+                  } else if (
+                    !confirm(
+                      `¿Agregar los ${r.rows.length} movimientos SIN borrar los ${existentes.length} que ya hay? Pueden quedar repetidos.`,
+                    )
+                  ) {
+                    e.target.value = "";
+                    return;
+                  }
+                }
                 tx.append(r.rows);
                 toast.success(`${r.rows.length} transacciones importadas`);
                 const completadas = r.bsExactas + r.bsAproximadas + r.pesos;

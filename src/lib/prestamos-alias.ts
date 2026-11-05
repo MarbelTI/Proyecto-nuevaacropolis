@@ -1,5 +1,4 @@
-import { useEffect, useState } from "react";
-import { guardarLocal } from "./utils";
+import { useConfigNube } from "./config-store";
 
 /**
  * Equivalencias de nombre para los préstamos.
@@ -21,32 +20,14 @@ export type GrupoPrestamo = {
 
 const K_ALIAS = "lector_ocr_prestamo_alias_v1";
 
-function load(): GrupoPrestamo[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = localStorage.getItem(K_ALIAS);
-    return raw ? (JSON.parse(raw) as GrupoPrestamo[]) : [];
-  } catch {
-    return [];
-  }
-}
+const SIN_GRUPOS: GrupoPrestamo[] = [];
 
+/** Compartidas en la nube: lo que une una persona lo ven todas. */
 export function usePrestamoAliases(): [GrupoPrestamo[], (next: GrupoPrestamo[]) => void] {
-  const [grupos, setGrupos] = useState<GrupoPrestamo[]>([]);
-
-  // Se lee después del primer render: en el servidor no hay localStorage, y
-  // leerlo durante el render haría que lo pintado en el servidor y en el
-  // navegador no coincidan.
-  useEffect(() => {
-    setGrupos(load());
-  }, []);
-
-  const guardar = (next: GrupoPrestamo[]) => {
-    setGrupos(next);
-    guardarLocal(K_ALIAS, next);
-  };
-
-  return [grupos, guardar];
+  return useConfigNube<GrupoPrestamo[]>("prestamos_alias", SIN_GRUPOS, {
+    legado: K_ALIAS,
+    normalizar: (v) => (Array.isArray(v) ? (v as GrupoPrestamo[]) : []),
+  });
 }
 
 /** Añade una clave a una persona, creándola si todavía no existe. */
@@ -80,24 +61,13 @@ const K_DESCARTES = "lector_ocr_prestamo_descartes_v1";
  * mostrarlo, no sobre si ocurrió.
  */
 export function usePrestamoDescartes(): [string[], (next: string[]) => void] {
-  const [ids, setIds] = useState<string[]>([]);
-
-  useEffect(() => {
-    try {
-      const raw = localStorage.getItem(K_DESCARTES);
-      setIds(raw ? (JSON.parse(raw) as string[]) : []);
-    } catch {
-      setIds([]);
-    }
-  }, []);
-
-  const guardar = (next: string[]) => {
-    setIds(next);
-    guardarLocal(K_DESCARTES, next);
-  };
-
-  return [ids, guardar];
+  return useConfigNube<string[]>("prestamos_descartes", SIN_DESCARTES, {
+    legado: K_DESCARTES,
+    normalizar: (v) =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [],
+  });
 }
+const SIN_DESCARTES: string[] = [];
 
 /** Quita una clave. Si la persona se queda sin ninguna, desaparece. */
 export function separar(grupos: GrupoPrestamo[], persona: string, clave: string): GrupoPrestamo[] {

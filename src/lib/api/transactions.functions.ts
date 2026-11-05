@@ -17,11 +17,18 @@ const TransactionSchema = z.object({
   tasa: z.number().nullable(),
   montoUsd: z.number(),
   banco: z.string(),
+  // La columna `revisar` ya existe en Supabase (migración 20260828000001, corrida
+  // el 2026-10-01). Opcional para no romper a quien mande filas sin ella.
+  revisar: z.string().optional(),
+  // Posición dentro del mismo día (columna de la migración 20261104000001).
+  orden: z.number().optional(),
 });
 
 const BcvRateSchema = z.object({
   isoDate: z.string(),
-  rate: z.number(),
+  // null = esa fecha solo tiene tasa euro (la columna admite null desde la
+  // migración 20261104000001).
+  rate: z.number().nullable(),
   rateEuro: z.number().optional(),
   source: z.string().optional(),
 });
@@ -71,16 +78,24 @@ export const syncTransactionsToSupabase = createServerFn({ method: "POST" })
       tasa: t.tasa,
       monto_usd: t.montoUsd,
       banco: t.banco,
+      ...(t.revisar != null ? { revisar: t.revisar } : {}),
+      ...(t.orden != null ? { orden: t.orden } : {}),
     }));
 
-    const { error } = await supabase.from("transactions").upsert(mapped, {
-      onConflict: "id",
-      ignoreDuplicates: false,
-    });
+    // Se devuelve el `updated_at` nuevo de cada fila: el cliente lo necesita para
+    // el bloqueo optimista de la siguiente edición de esas mismas filas.
+    const updatedAt: Record<string, string> = {};
+    for (let i = 0; i < mapped.length; i += 500) {
+      const { data: rows, error } = await supabase
+        .from("transactions")
+        .upsert(mapped.slice(i, i + 500), { onConflict: "id", ignoreDuplicates: false })
+        .select("id, updated_at");
+      if (error) return { ok: false, error: error.message };
+      for (const r of rows ?? []) updatedAt[r.id as string] = r.updated_at as string;
+    }
 
-    if (error) return { ok: false, error: error.message };
-    await registrarActividad(supabase, session, "transacciones:subir", `${mapped.length} filas`);
-    return { ok: true, count: mapped.length };
+    await registrarActividad(supabase, session, "transacciones:guardar", `${mapped.length} filas`);
+    return { ok: true, count: mapped.length, updatedAt };
   });
 
 export const syncBcvRatesToSupabase = createServerFn({ method: "POST" })
@@ -206,8 +221,8 @@ export const loadBcvRatesFromSupabase = createServerFn({ method: "POST" })
       if (error) return { ok: false, error: error.message, data: {} };
       for (const r of rows ?? []) {
         const entry: { dolar?: number; euro?: number } = {};
-        if (r.rate != null) entry.dolar = r.rate;
-        if (r.rate_euro != null) entry.euro = r.rate_euro;
+        if (r.rate != null) entry.dolar = Number(r.rate);
+        if (r.rate_euro != null) entry.euro = Number(r.rate_euro);
         rates[r.iso_date] = entry;
       }
       if (!rows || rows.length < PAGINA) break;
@@ -236,6 +251,8 @@ function transactionToRow(t: ServerTransaction) {
     tasa: t.tasa,
     monto_usd: t.montoUsd,
     banco: t.banco,
+    ...(t.revisar != null ? { revisar: t.revisar } : {}),
+    ...(t.orden != null ? { orden: t.orden } : {}),
   };
 }
 
@@ -254,6 +271,7 @@ function rowToTransaction(r: any): ServerTransaction {
     tasa: r.tasa != null ? Number(r.tasa) : null,
     montoUsd: Number(r.monto_usd),
     banco: r.banco,
+    revisar: r.revisar ?? "",
   };
 }
 
@@ -361,6 +379,102 @@ export const eliminarTransaccionEnNube = createServerFn({ method: "POST" })
     const { error } = await supabase.from("transactions").delete().eq("id", data.id);
     if (error) return { ok: false as const, error: error.message };
     await registrarActividad(supabase, session, "transacciones:eliminar", "1 fila");
+    return { ok: true as const };
+  });
+
+/** Elimina varias transacciones de una vez (borrado en lote, reemplazo de meses). */
+export const eliminarTransaccionesEnNube = createServerFn({ method: "POST" })
+  .inputValidator(z.object({ ids: z.array(z.string()), accessToken: accessTokenField }))
+  .handler(async ({ data }) => {
+    const session = await getSessionUser(data.accessToken);
+    if (!session || !canManageFinanzas(session.role)) {
+      return { ok: false as const, error: "No autorizado" };
+    }
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+      return { ok: false as const, error: "Supabase not configured" };
+    }
+    const { createClient } = await import("@supabase/supabase-js");
+    const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      global: { headers: { Authorization: `Bearer ${data.accessToken}` } },
+    });
+    // De a 200: un `in (...)` con miles de uuids revienta el largo de la URL.
+    for (let i = 0; i < data.ids.length; i += 200) {
+      const { error } = await supabase
+        .from("transactions")
+        .delete()
+        .in("id", data.ids.slice(i, i + 200));
+      if (error) return { ok: false as const, error: error.message };
+    }
+    await registrarActividad(
+      supabase,
+      session,
+      "transacciones:eliminar",
+      `${data.ids.length} filas`,
+    );
+    return { ok: true as const };
+  });
+
+/**
+ * "Huella" barata de la tabla: cuántas filas hay y cuál fue el último cambio.
+ * El cliente la consulta cada pocos segundos y solo vuelve a bajar la lista
+ * completa cuando cambia — así ve lo que hacen los demás sin bajar mil filas
+ * a cada rato. Un borrado cambia la cuenta; una edición o alta, el máximo.
+ */
+export const huellaTransacciones = createServerFn({ method: "POST" })
+  .inputValidator(z.object({ accessToken: accessTokenField }))
+  .handler(async ({ data }) => {
+    const session = await getSessionUser(data.accessToken);
+    if (!session || !canReadFinanzas(session.role)) {
+      return { ok: false as const, error: "No autorizado" };
+    }
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+      return { ok: false as const, error: "Supabase not configured" };
+    }
+    const { createClient } = await import("@supabase/supabase-js");
+    const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      global: { headers: { Authorization: `Bearer ${data.accessToken}` } },
+    });
+    const {
+      data: rows,
+      count,
+      error,
+    } = await supabase
+      .from("transactions")
+      .select("updated_at", { count: "exact" })
+      .order("updated_at", { ascending: false })
+      .limit(1);
+    if (error) return { ok: false as const, error: error.message };
+    return { ok: true as const, huella: `${count ?? 0}|${rows?.[0]?.updated_at ?? ""}` };
+  });
+
+/** Borra tasas BCV por fecha (ISO). */
+export const eliminarTasasBcvEnNube = createServerFn({ method: "POST" })
+  .inputValidator(z.object({ isoDates: z.array(z.string()), accessToken: accessTokenField }))
+  .handler(async ({ data }) => {
+    const session = await getSessionUser(data.accessToken);
+    if (!session || !canManageFinanzas(session.role)) {
+      return { ok: false as const, error: "No autorizado" };
+    }
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+      return { ok: false as const, error: "Supabase not configured" };
+    }
+    const { createClient } = await import("@supabase/supabase-js");
+    const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      global: { headers: { Authorization: `Bearer ${data.accessToken}` } },
+    });
+    for (let i = 0; i < data.isoDates.length; i += 200) {
+      const { error } = await supabase
+        .from("bcv_rates")
+        .delete()
+        .in("iso_date", data.isoDates.slice(i, i + 200));
+      if (error) return { ok: false as const, error: error.message };
+    }
+    await registrarActividad(
+      supabase,
+      session,
+      "tasas_bcv:eliminar",
+      `${data.isoDates.length} fechas`,
+    );
     return { ok: true as const };
   });
 

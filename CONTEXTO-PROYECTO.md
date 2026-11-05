@@ -151,7 +151,6 @@ Finanzas  ▾             ← grupo desplegable
    Tasas BCV
 Solvencias
 Escolásticas            ← por dentro se sigue llamando "asistencias"
-Copia en la nube        (solo super_admin)
 ```
 
 ### Escolásticas
@@ -208,32 +207,30 @@ navegador y admiten `{nombre}`, que se reemplaza por el primer nombre.
 
 ## 6. Dónde viven los datos
 
-### En el navegador (localStorage)
+**Desde el 2026-11-04, todo vive en Supabase y solo ahí.** No hay copia en el
+navegador ni botones de subir/bajar: lo que ve una persona es lo que ven todas,
+y lo que se borra se borra para todas (respetando los roles de la sección 8).
 
-Es el sitio primario de casi todo. Las claves de asistencias empiezan por
-`sisfia_` y las de finanzas por `lector_ocr_`. **No se renombran nunca**: quien
-ya tenga datos cargados los perdería.
+| Qué                                         | Dónde                                   | Cómo se mantiene al día             |
+| ------------------------------------------- | --------------------------------------- | ----------------------------------- |
+| Transacciones                               | `transactions`                          | `useTransactions()` — fila por fila, con bloqueo optimista por `updated_at` |
+| Tasas BCV                                   | `bcv_rates`                             | `useBcvRates()` vía `useEspejoNube` |
+| Alumnos                                     | `students` (+ vistas por rol)           | `useEditableStudents()` vía `useEspejoNube` |
+| Asistencias, temas, reflexiones             | tablas `att_`                           | `useAsistenciasEnNube()` — guarda solo las aulas que cambiaron |
+| Categorías, bancos, aulas, plantillas WhatsApp, alias y descartes de préstamos | `app_config` (una fila por clave) | `useConfigNube()` (`config-store.ts`) |
+| Cuentas y roles                             | `profiles`                              | Automático, al registrarse          |
 
-### En Supabase
+Piezas comunes en `src/lib/nube.ts`: cada cambio se guarda solo; cada 20 s (y
+al volver a la pestaña) se mira si alguien más cambió algo. Si un guardado
+falla, se avisa y la pantalla vuelve a mostrar lo que de verdad hay en la nube.
+Si dos personas editan la MISMA transacción, la segunda recibe el aviso y ve la
+versión de la primera; no se pisa en silencio.
 
-Con dos caminos de subida distintos, según la sección:
+Las claves viejas de localStorage (`lector_ocr_…`, `sisfia_…`) ya no se
+escriben. Se leen una sola vez para subir lo que un equipo tuviera y nunca llegó
+a la nube; en transacciones, eso se pregunta en pantalla en vez de subirse solo.
 
-| Qué                                    | Tablas                                                          | Desde dónde se sincroniza          |
-| -------------------------------------- | --------------------------------------------------------------- | ---------------------------------- |
-| Transacciones, tasas BCV y alumnos     | `transactions`, `bcv_rates`, `students`                          | "Copia en la nube" (menú lateral)  |
-| Asistencias, temas y reflexiones       | `att_aulas`, `att_asistencias`, `att_reflexiones`, `att_reflexion_asistencia` | Dentro de Escolásticas             |
-| Cuentas y roles                        | `profiles`                                                        | Automático, al registrarse          |
-
-**Las asistencias ya se sincronizan con Supabase**, mediante esas cuatro tablas
-con prefijo `att_`. El prefijo existe porque las migraciones viejas hablaban de
-unas tablas `aulas`/`asistencias` que nunca llegaron a crearse; empezar de cero
-con nombres nuevos evitó arrastrar ese enredo.
-
-Detalle importante de la subida de asistencias: **reemplaza, pero solo las
-aulas que van en el envío**. Así un celador que sincroniza la suya no deja sin
-datos a las demás.
-
----
+Queda en el navegador solo el historial de mensajes de WhatsApp (`wa_log`).
 
 ## 7. Base de datos
 

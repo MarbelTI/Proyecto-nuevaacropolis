@@ -1,39 +1,43 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
-import { supabase } from "./supabase";
 import {
   loadTransactionsFromSupabase,
-  crearTransaccionEnNube,
+  syncTransactionsToSupabase,
   actualizarTransaccionEnNube,
-  eliminarTransaccionEnNube,
+  eliminarTransaccionesEnNube,
+  huellaTransacciones,
+  syncBcvRatesToSupabase,
+  loadBcvRatesFromSupabase,
+  eliminarTasasBcvEnNube,
 } from "./api/transactions.functions";
+import {
+  syncStudentsToSupabase,
+  loadStudentsFromSupabase,
+  eliminarAlumnosEnNube,
+} from "./api/students.functions";
+import { getAccessToken, useEspejoNube, useRefresco, useSesionId } from "./nube";
+import { useConfigNube } from "./config-store";
 import {
   AULAS_DEFAULT,
   CATEGORIAS_GASTO,
   CATEGORIAS_INGRESO,
-  STUDENTS,
   type Actividad,
   type Condicion,
   type CuotaOverrideTemporal,
 } from "./students-data";
+import { nuevoId } from "./utils";
 
+// Claves de localStorage de ANTES del cambio a nube directa (2026-11-04). Ya no
+// se escribe en ellas: solo se leen una vez para subir a la nube lo que un
+// equipo tuviera y nunca llegó a subirse.
 const K_ING = "lector_ocr_ingresos";
 const K_GAS = "lector_ocr_gastos";
 const K_BNC = "lector_ocr_bancos";
 const K_STU = "lector_ocr_alumnos_v3";
-const K_STU_V2 = "lector_ocr_alumnos_v2";
-const K_STU_V1 = "lector_ocr_alumnos";
 const K_AULAS = "lector_ocr_aulas";
 const K_TX = "lector_ocr_transacciones_v1";
-// `updated_at` que trajo Supabase por transacción — hace falta para el bloqueo optimista
-// (cloud-source-of-truth, design.md decisión 2). Aparte del tipo `Transaction` a propósito: no
-// hace falta que lo cargue cada pantalla que usa `Transaction`.
-const K_TX_META = "lector_ocr_transacciones_meta_v1";
-// Ids con un cambio que no se confirmó en Supabase (falló la llamada de red).
-const K_TX_PENDIENTES = "lector_ocr_transacciones_pendientes_v1";
 const K_BCV = "lector_ocr_bcv_v1";
-const K_SEED = "lector_ocr_seed_v4";
+const K_TX_LEGADO_RESUELTO = "lector_ocr_transacciones_legado_resuelto";
 
 // Los opcionales se declaran `?: T | undefined` y no solo `?: T`.
 //
@@ -89,34 +93,9 @@ export type Transaction = {
   banco: string;
   /** Nota de revisión pendiente; vacío = sin marcar. */
   revisar: string;
+  /** Posición dentro del mismo día (flechas arriba/abajo). La pone el hook. */
+  orden?: number | undefined;
 };
-
-function parseMoney(s: unknown): number {
-  if (typeof s === "number" && isFinite(s)) return s;
-  if (typeof s !== "string") return 0;
-  // El punto no necesita barra invertida dentro de los corchetes: ahí ya es un
-  // punto literal, no el comodín "cualquier carácter".
-  let clean = s.trim().replace(/[^0-9,\-.]/g, "");
-  if (clean.includes(",") && clean.includes(".")) {
-    const lastDot = clean.lastIndexOf(".");
-    const lastComma = clean.lastIndexOf(",");
-    if (lastDot > lastComma) clean = clean.replace(/,/g, "");
-    else clean = clean.replace(/\./g, "").replace(",", ".");
-  } else if (clean.includes(",") && !clean.includes(".")) {
-    clean = clean.replace(",", ".");
-  }
-  const n = parseFloat(clean);
-  if (isNaN(n)) {
-    console.warn("parseMoney: NaN from", JSON.stringify(s));
-    return 0;
-  }
-  return n;
-}
-
-function parseMoneyOrNull(s: unknown): number | null {
-  if (s === "" || s == null) return null;
-  return parseMoney(s);
-}
 
 /**
  * Tasas BCV de una fecha: bolívares por dólar y/o por euro. Ambas son
@@ -127,10 +106,8 @@ export type BcvRateEntry = { dolar?: number; euro?: number };
 /** Mapa fecha ISO (YYYY-MM-DD) -> tasas BCV de esa fecha. */
 export type BcvRates = Record<string, BcvRateEntry>;
 
-// Antes de este cambio cada fecha guardaba directamente el número de la tasa
-// dólar (`Record<string, number>`). Los datos guardados en localStorage antes
-// de este cambio siguen en ese formato viejo: se envuelven como `{ dolar }`
-// al leerlos, en vez de migrar el localStorage en caliente.
+// Los datos viejos de localStorage guardaban directamente el número de la
+// tasa dólar (`Record<string, number>`): se envuelven como `{ dolar }`.
 function normalizeBcvRates(raw: Record<string, unknown>): BcvRates {
   const out: BcvRates = {};
   for (const [iso, v] of Object.entries(raw)) {
@@ -143,17 +120,21 @@ function normalizeBcvRates(raw: Record<string, unknown>): BcvRates {
   return out;
 }
 
-function load<T>(key: string, fallback: T): T {
-  if (typeof window === "undefined") return fallback;
+function leerLocal<T>(key: string): T | undefined {
+  if (typeof window === "undefined") return undefined;
   try {
     const v = localStorage.getItem(key);
-    return v ? (JSON.parse(v) as T) : fallback;
+    return v ? (JSON.parse(v) as T) : undefined;
   } catch {
-    return fallback;
+    return undefined;
   }
 }
 
-import { guardarLocal as save, nuevoId } from "./utils";
+const puedeFinanzas = (rol?: string) => rol === "super_admin" || rol === "finanzas";
+const puedeAlumnos = (rol?: string) =>
+  rol === "super_admin" || rol === "finanzas" || rol === "celador_estudios";
+
+// ==================== Listas de configuración (nube) ====================
 
 const BANCOS_DEFAULT = [
   "Efectivo USD",
@@ -165,493 +146,387 @@ const BANCOS_DEFAULT = [
   "Bco Provincial",
   "Pago Móvil",
 ];
+const DEF_ING: string[] = [...CATEGORIAS_INGRESO];
+const DEF_GAS: string[] = [...CATEGORIAS_GASTO];
+
+const comoLista = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 
 export function useEditableList(
   kind: "ingresos" | "gastos" | "bancos",
 ): [string[], (next: string[]) => void] {
-  const key = kind === "ingresos" ? K_ING : kind === "gastos" ? K_GAS : K_BNC;
-  const def =
-    kind === "ingresos"
-      ? [...CATEGORIAS_INGRESO]
-      : kind === "gastos"
-        ? [...CATEGORIAS_GASTO]
-        : [...BANCOS_DEFAULT];
-  const [items, setItems] = useState<string[]>(def);
-  useEffect(() => {
-    setItems(load<string[]>(key, def));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  const setter = (next: string[]) => {
-    setItems(next);
-    save(key, next);
-  };
-  return [items, setter];
+  const ing = useConfigNube<string[]>("categorias_ingreso", DEF_ING, {
+    legado: K_ING,
+    normalizar: comoLista,
+  });
+  const gas = useConfigNube<string[]>("categorias_gasto", DEF_GAS, {
+    legado: K_GAS,
+    normalizar: comoLista,
+  });
+  const bnc = useConfigNube<string[]>("bancos", BANCOS_DEFAULT, {
+    legado: K_BNC,
+    normalizar: comoLista,
+  });
+  return kind === "ingresos" ? ing : kind === "gastos" ? gas : bnc;
 }
+
+const normalizarAulas = (v: unknown): string[] =>
+  // Las aulas nuevas por defecto siempre están incluidas.
+  Array.from(new Set([...comoLista(v), ...AULAS_DEFAULT]));
 
 export function useEditableAulas(): [string[], (next: string[]) => void] {
-  const [items, setItems] = useState<string[]>(AULAS_DEFAULT);
-  useEffect(() => {
-    const stored = load<string[]>(K_AULAS, AULAS_DEFAULT);
-    // Asegurar que las aulas nuevas por defecto siempre estén incluidas.
-    const merged = Array.from(new Set([...stored, ...AULAS_DEFAULT]));
-    setItems(merged);
-    if (merged.length !== stored.length) save(K_AULAS, merged);
-  }, []);
-  const setter = (next: string[]) => {
-    setItems(next);
-    save(K_AULAS, next);
-  };
+  return useConfigNube<string[]>("aulas", AULAS_DEFAULT, {
+    legado: K_AULAS,
+    normalizar: normalizarAulas,
+  });
+}
+
+// ==================== Alumnos (nube) ====================
+
+/** Igualdad de contenido de un alumno, para no reescribir filas que no cambiaron. */
+const mismoAlumno = (a: Student, b: Student) => JSON.stringify(a) === JSON.stringify(b);
+
+export function useEditableStudents(rol?: string): [Student[], (next: Student[]) => void] {
+  const sesionId = useSesionId();
+  const [items, setItems] = useState<Student[]>([]);
+
+  useEspejoNube<Student[]>({
+    nombre: "Alumnos",
+    sesionId,
+    valor: items,
+    aplicarRemoto: setItems,
+    puedeGuardar: puedeAlumnos(rol),
+    cargar: async (accessToken) => {
+      const res = await loadStudentsFromSupabase({ data: { accessToken } });
+      return res.ok ? (res.data as Student[]) : null;
+    },
+    guardar: async (anterior, nuevo, accessToken) => {
+      const prev = new Map(anterior.map((s) => [s.id, s]));
+      const cambiados = nuevo.filter((s) => {
+        const p = prev.get(s.id);
+        return !p || !mismoAlumno(p, s);
+      });
+      const vivos = new Set(nuevo.map((s) => s.id));
+      const quitados = anterior.filter((s) => s.id && !vivos.has(s.id)).map((s) => s.id!);
+      if (cambiados.length) {
+        const r = await syncStudentsToSupabase({
+          data: { students: cambiados as (Student & { id: string })[], accessToken },
+        });
+        if (!r.ok) return r.error ?? "error";
+      }
+      if (quitados.length) {
+        const r = await eliminarAlumnosEnNube({ data: { ids: quitados, accessToken } });
+        if (!r.ok) return r.error ?? "error";
+      }
+      return null;
+    },
+    // Si la nube no tiene ningún alumno pero este equipo sí, se suben.
+    primeraCarga: (remoto) => {
+      if (remoto.length) return null;
+      const local = leerLocal<Student[]>(K_STU);
+      return local?.length ? local.map((s) => (s.id ? s : { ...s, id: nuevoId() })) : null;
+    },
+  });
+
+  // Todo alumno nuevo nace con id: es la clave con la que se guarda en la nube.
+  const setter = (next: Student[]) =>
+    setItems(next.map((s) => (s.id ? s : { ...s, id: nuevoId() })));
   return [items, setter];
 }
 
-// Igualdad exacta y de más específico a más general, igual que aulaStartYm en
-// fees-logic.ts. Antes se comparaba con `a.includes("Arjuna I")`, que es
-// subcadena: "Arjuna II" y "Arjuna II 2026" contienen "Arjuna I", así que la
-// primera condición se quedaba con las tres aulas Arjuna y la segunda línea
-// nunca llegaba a ejecutarse.
-function defaultFechaIngreso(aulas: string[]): string {
-  if (aulas.includes("Arjuna II 2026")) return "2026-06-05";
-  if (aulas.includes("Arjuna I")) return "2026-02-05";
-  return "2026-01-01";
-}
+// ==================== Transacciones (nube, fila por fila) ====================
 
-function seedFromDefault(): Student[] {
-  return STUDENTS.map((s) => ({
-    nombre: s.nombre,
-    aulas: [...s.aulas],
-    condicion: s.condicion,
-    actividad: s.actividad ?? "Activo",
-    celador: s.celador ?? false,
-    cuotaOverride: s.cuotaOverride,
-    cuotaOverridesTemporales: s.cuotaOverridesTemporales
-      ? [...s.cuotaOverridesTemporales]
-      : undefined,
-    fechaIngreso: s.fechaIngreso ?? defaultFechaIngreso(s.aulas),
-  }));
-}
-
-export function useEditableStudents(): [Student[], (next: Student[]) => void] {
-  const [items, setItems] = useState<Student[]>(seedFromDefault());
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    try {
-      const raw = localStorage.getItem(K_STU);
-      let base: Student[] | null = raw ? (JSON.parse(raw) as Student[]) : null;
-      if (!base) {
-        // Migrar v2 (nombre + aulas)
-        const v2 = localStorage.getItem(K_STU_V2);
-        if (v2) {
-          base = (JSON.parse(v2) as { nombre: string; aulas: string[] }[]).map((s) => ({
-            nombre: s.nombre,
-            aulas: s.aulas,
-            actividad: "Activo",
-          }));
-        }
-        // Migrar v1
-        if (!base) {
-          const v1 = localStorage.getItem(K_STU_V1);
-          if (v1) {
-            base = (JSON.parse(v1) as { nombre: string; aula: string }[]).map((s) => ({
-              nombre: s.nombre,
-              aulas: [s.aula],
-              actividad: "Activo",
-            }));
-          }
-        }
-      }
-      base ||= seedFromDefault();
-      if (!base) return;
-
-      // Enriquecer con condición/celador/actividad desde la semilla si faltan.
-      const seed = seedFromDefault();
-      const seedByName = new Map(seed.map((s) => [s.nombre.toLowerCase(), s]));
-      base = base.map((s) => {
-        const from = seedByName.get(s.nombre.toLowerCase());
-        return {
-          ...s,
-          actividad: s.actividad ?? from?.actividad ?? "Activo",
-          condicion: s.condicion ?? from?.condicion,
-          celador: s.celador ?? from?.celador ?? false,
-          fechaIngreso: s.fechaIngreso ?? from?.fechaIngreso ?? defaultFechaIngreso(s.aulas),
-        };
-      });
-
-      // Seed v3: agregar alumnos y correcciones nuevas que no existan en base.
-      const seedFlag = localStorage.getItem(K_SEED);
-      if (seedFlag !== "1") {
-        const existing = new Set(base.map((s) => s.nombre.toLowerCase()));
-        for (const s of seed) {
-          if (!existing.has(s.nombre.toLowerCase())) base.push(s);
-        }
-        localStorage.setItem(K_SEED, "1");
-      }
-
-      // Migración v3→v4: mover alumnos de Arjuna II a Krishna VI
-      const krishnaVIFromArjuna = new Map<string, { aulas: string[]; condicion?: string }>([
-        ["Carmen Gonzalez", { aulas: ["Krishna VI"], condicion: "Miembro" }],
-        ["Gabina Useche", { aulas: ["Krishna VI"], condicion: "Miembro" }],
-        ["Jose Figueroa", { aulas: ["Krishna VI"], condicion: "Miembro" }],
-        ["Karla Marquez", { aulas: ["Krishna VI"], condicion: "Miembro" }],
-        ["Marta Ruda", { aulas: ["Krishna VI"], condicion: "Miembro" }],
-        ["Neicy Fortoul", { aulas: ["Krishna VI"], condicion: "Miembro" }],
-        ["Pedro Diaz", { aulas: ["Krishna VI"], condicion: "Miembro" }],
-        ["William Zambrano", { aulas: ["Krishna VI"], condicion: "Miembro" }],
-        ["Yennifer Angarita", { aulas: ["Krishna VI"], condicion: "Miembro" }],
-      ]);
-      base = base.map((s) => {
-        const mig = krishnaVIFromArjuna.get(s.nombre);
-        if (mig && !s.aulas.includes("Krishna VI")) {
-          return { ...s, aulas: mig.aulas, condicion: mig.condicion as Condicion | undefined };
-        }
-        return s;
-      });
-      // Corregir condición/actividad de alumnos que ya estaban en Krishna VI
-      const fixes = new Map<string, Partial<Student>>([
-        ["Claudia Quintero", { condicion: "Probacionista" as const }],
-        ["Juan Rodriguez", { condicion: "Probacionista" as const, actividad: "Retirado" as const }],
-        ["Nelson Garcia", { condicion: "Probacionista" as const, actividad: "Retirado" as const }],
-      ]);
-      base = base.map((s) => {
-        const fix = fixes.get(s.nombre);
-        return fix ? { ...s, ...fix } : s;
-      });
-
-      // Migrar cuotaOverridesTemporales desde la seed a alumnos en localStorage que no los tengan
-      const TEMP_OVERRIDE_DONE = "lector_ocr_temp_override_v1_done";
-      if (!localStorage.getItem(TEMP_OVERRIDE_DONE)) {
-        const seedOverrides = new Map<string, Student["cuotaOverridesTemporales"]>();
-        for (const s of seed) {
-          if (s.cuotaOverridesTemporales?.length)
-            seedOverrides.set(s.nombre.toLowerCase(), s.cuotaOverridesTemporales);
-        }
-        if (seedOverrides.size) {
-          base = base.map((s) => {
-            const key = s.nombre.toLowerCase();
-            if (!s.cuotaOverridesTemporales?.length && seedOverrides.has(key)) {
-              return { ...s, cuotaOverridesTemporales: seedOverrides.get(key) };
-            }
-            return s;
-          });
-        }
-        localStorage.setItem(TEMP_OVERRIDE_DONE, "1");
-      }
-
-      setItems(base);
-      save(K_STU, base);
-    } catch {
-      setItems(seedFromDefault());
-    }
-  }, []);
-  const setter = (next: Student[]) => {
-    setItems(next);
-    save(K_STU, next);
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function filaATransaccion(r: any): Transaction {
+  return {
+    id: r.id,
+    fecha: r.fecha,
+    mes: r.mes,
+    tipo: r.tipo,
+    categoria: r.categoria,
+    descripcion: r.descripcion,
+    mensualidad: r.mensualidad,
+    moneda: r.moneda,
+    monto: Number(r.monto),
+    tasa: r.tasa != null ? Number(r.tasa) : null,
+    montoUsd: Number(r.monto_usd),
+    banco: r.banco,
+    revisar: r.revisar ?? "",
+    orden: r.orden ?? 0,
   };
-  return [items, setter];
 }
 
-// ==================== Transacciones (persistidas) ====================
+const fechaSortKey = (t: Transaction) => {
+  const [d, m, y] = t.fecha.split("/");
+  return `${y}-${m}-${d}`;
+};
 
-async function getAccessToken(): Promise<string | undefined> {
-  try {
-    const { data } = await supabase.auth.getSession();
-    return data.session?.access_token ?? undefined;
-  } catch {
-    return undefined;
-  }
+/** Orden cronológico; dentro del mismo día, el que se fijó con las flechas. */
+function ordenar(list: Transaction[]): Transaction[] {
+  return [...list].sort(
+    (a, b) => fechaSortKey(a).localeCompare(fechaSortKey(b)) || (a.orden ?? 0) - (b.orden ?? 0),
+  );
 }
 
-function enLinea(): boolean {
-  return typeof navigator === "undefined" || navigator.onLine;
+/**
+ * Fija `orden` según la posición en la lista. Se ordena SOLO por fecha (sort
+ * estable) para respetar el orden en que vienen dentro de cada día: así es
+ * como las flechas expresan "este va antes que aquel".
+ */
+function renumerarPorDia(list: Transaction[]): Transaction[] {
+  const porFecha = [...list].sort((a, b) => fechaSortKey(a).localeCompare(fechaSortKey(b)));
+  const contador = new Map<string, number>();
+  return porFecha.map((t) => {
+    const n = contador.get(t.fecha) ?? 0;
+    contador.set(t.fecha, n + 1);
+    return t.orden === n ? t : { ...t, orden: n };
+  });
 }
 
-export function useTransactions(): {
+export function useTransactions(rol?: string): {
   list: Transaction[];
   append: (rows: Omit<Transaction, "id">[]) => void;
   update: <K extends keyof Transaction>(id: string, field: K, value: Transaction[K]) => void;
   replace: (id: string, transaction: Transaction) => void;
-  /** Reemplaza la lista completa (para correcciones en lote). */
+  /** Reemplaza la lista completa (correcciones en lote, reordenar, restaurar): guarda la diferencia. */
   replaceAll: (rows: Transaction[]) => void;
   remove: (id: string) => void;
   removeMany: (ids: Set<string>) => void;
   duplicateAfter: (id: string) => void;
-  clear: () => void;
-  /** Cambios que no se pudieron confirmar en Supabase todavía (ver "Copia en la nube"). */
-  pendientesDeSubir: number;
-  /**
-   * Quita ids del contador de pendientes sin pasar por `guardarEnNube` — para cuando "Subir a
-   * nube" (el botón masivo de `SupabaseSync.tsx`) ya los subió por su cuenta y el contador de
-   * pendientes quedaría mintiendo si nadie se lo avisa.
-   */
-  limpiarPendientes: (ids: Iterable<string>) => void;
-  /**
-   * Cambios que NO se guardaron porque alguien más modificó esa misma fila primero. A propósito
-   * separado de `pendientesDeSubir`: ese otro contador invita a "Subir a nube", que pisaría sin
-   * preguntar lo que la otra persona ya guardó — aquí la salida correcta es recargar, no reintentar.
-   */
-  conflictosSinGuardar: number;
-  /** Cargando la lista desde Supabase al abrir — ver design.md de cloud-source-of-truth. */
+  /** Cargando la lista desde Supabase la primera vez. */
   cargandoDeNube: boolean;
+  /** Movimientos que este equipo tenía guardados y que no están en la nube. */
+  huerfanasLocales: Transaction[];
+  resolverHuerfanas: (subir: boolean) => void;
 } {
+  const sesionId = useSesionId();
   const [list, setList] = useState<Transaction[]>([]);
-  const [pendientes, setPendientes] = useState<Set<string>>(() => new Set());
-  const [conflictos, setConflictos] = useState<Set<string>>(() => new Set());
-  const [cargandoDeNube, setCargandoDeNube] = useState(false);
-  // `updated_at` conocido por transacción, para el bloqueo optimista. No es estado de React
-  // porque no necesita volver a renderizar nada por sí solo — solo lo leen los mutadores.
-  const metaRef = useRef<Record<string, string>>({});
+  const [cargandoDeNube, setCargando] = useState(false);
+  const [huerfanas, setHuerfanas] = useState<Transaction[]>([]);
+  // `updated_at` que trajo Supabase por fila: es la base del bloqueo optimista.
+  const meta = useRef<Record<string, string>>({});
+  const listRef = useRef<Transaction[]>([]);
+  listRef.current = list;
+  const enVuelo = useRef(0);
+  const huella = useRef("");
+  const escribe = puedeFinanzas(rol);
 
-  const loadTx = useServerFn(loadTransactionsFromSupabase);
-  const crearTx = useServerFn(crearTransaccionEnNube);
-  const actualizarTx = useServerFn(actualizarTransaccionEnNube);
-  const eliminarTx = useServerFn(eliminarTransaccionEnNube);
-
-  const marcarPendiente = (id: string) => {
-    setPendientes((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      save(K_TX_PENDIENTES, [...next]);
-      return next;
-    });
-  };
-  const quitarPendiente = (id: string) => {
-    setPendientes((prev) => {
-      if (!prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.delete(id);
-      save(K_TX_PENDIENTES, [...next]);
-      return next;
-    });
-  };
-  const limpiarPendientes = (ids: Iterable<string>) => {
-    setPendientes((prev) => {
-      const next = new Set(prev);
-      let cambio = false;
-      for (const id of ids) {
-        if (next.delete(id)) cambio = true;
-      }
-      if (!cambio) return prev;
-      save(K_TX_PENDIENTES, [...next]);
-      return next;
-    });
+  const aplicar = (next: Transaction[]) => {
+    listRef.current = next;
+    setList(next);
   };
 
-  // Guarda una transacción en Supabase fila por fila: crea si nunca se sincronizó (no hay
-  // `updated_at` conocido), actualiza con bloqueo optimista si ya existía.
-  const guardarEnNube = async (t: Transaction) => {
+  const recargar = async (motivo?: string) => {
     const accessToken = await getAccessToken();
-    const expected = metaRef.current[t.id];
-    try {
-      const res = expected
-        ? await actualizarTx({ data: { transaction: t, expectedUpdatedAt: expected, accessToken } })
-        : await crearTx({ data: { transaction: t, accessToken } });
-      if (res.ok) {
-        metaRef.current[t.id] = res.updatedAt;
-        save(K_TX_META, metaRef.current);
-        quitarPendiente(t.id);
-        setConflictos((prev) => {
-          if (!prev.has(t.id)) return prev;
-          const next = new Set(prev);
-          next.delete(t.id);
-          return next;
-        });
-        return;
-      }
-      if ("conflict" in res && res.conflict) {
-        // A propósito NO se marca pendiente: "pendiente" invita a "Subir a nube", que pisaría
-        // sin preguntar el cambio que la otra persona ya guardó. La única salida correcta acá es
-        // recargar la página (vuelve a traer la versión real de Supabase) y rehacer el cambio.
-        toast.error(
-          `"${t.descripcion || "esa transacción"}" fue modificada por otra persona — recarga la página y repite tu cambio ahí.`,
-        );
-        setConflictos((prev) => (prev.has(t.id) ? prev : new Set(prev).add(t.id)));
-        return;
-      }
-      toast.error(`No se pudo guardar en la nube: ${"error" in res ? res.error : ""}`);
-      marcarPendiente(t.id);
-    } catch {
-      toast.error("Sin conexión con la nube — el cambio quedó solo en este dispositivo.");
-      marcarPendiente(t.id);
+    if (!accessToken) return;
+    const res = await loadTransactionsFromSupabase({ data: { accessToken } });
+    if (!res.ok) {
+      if (motivo) toast.error(`No se pudo leer la nube: ${res.error}`);
+      return;
     }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const filas = res.data as any[];
+    const m: Record<string, string> = {};
+    for (const r of filas) m[r.id] = r.updated_at;
+    meta.current = m;
+    aplicar(ordenar(filas.map(filaATransaccion)));
+    const h = await huellaTransacciones({ data: { accessToken } }).catch(() => null);
+    if (h?.ok) huella.current = h.huella;
+    return filas;
   };
 
-  const eliminarEnNube = async (id: string) => {
-    const accessToken = await getAccessToken();
-    try {
-      const res = await eliminarTx({ data: { id, accessToken } });
-      if (res.ok) {
-        delete metaRef.current[id];
-        save(K_TX_META, metaRef.current);
-        quitarPendiente(id);
-      } else {
-        toast.error(`No se pudo eliminar en la nube: ${"error" in res ? res.error : ""}`);
-        marcarPendiente(id);
-      }
-    } catch {
-      toast.error("Sin conexión con la nube — la eliminación quedó solo en este dispositivo.");
-      marcarPendiente(id);
-    }
-  };
-
+  // Primera carga, y al cambiar de usuario.
   useEffect(() => {
-    // Aquí `any` es lo honesto: esto sale de localStorage, escrito por
-    // versiones anteriores de la app cuando los montos eran texto y el OCR
-    // ponía el año mal. Las dos migraciones de abajo existen precisamente para
-    // llevarlo a la forma actual; tipar la entrada como `Transaction` sería
-    // afirmar algo que todavía no es cierto.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let data = load<any[]>(K_TX, []);
-
-    // Migración string → number (una vez)
-    const MIG_DONE = "lector_ocr_migracion_numerica_v1_done";
-    if (!localStorage.getItem(MIG_DONE) && data.length > 0 && typeof data[0].monto === "string") {
-      localStorage.setItem("lector_ocr_transacciones_v1_backup_pre_numeric", JSON.stringify(data));
-      data = data.map((t) => ({
-        ...t,
-        monto: parseMoney(t.monto),
-        tasa: parseMoneyOrNull(t.tasa),
-        montoUsd: parseMoney(t.montoUsd),
-      }));
-      save(K_TX, data as Transaction[]);
-      localStorage.setItem(MIG_DONE, "1");
-    }
-
-    // Migrar fechas 2024 → 2026 (OCR asignó año incorrecto)
-    let changed = false;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    data = data.map((t: any) => {
-      if (t.fecha && t.fecha.includes("/2024")) {
-        changed = true;
-        const next = { ...t, fecha: t.fecha.replace("/2024", "/2026") };
-        if (t.mes) next.mes = t.mes.replace("2024", "2026");
-        return next;
-      }
-      return t;
-    });
-    if (changed) save(K_TX, data as Transaction[]);
-    setList(data as Transaction[]);
-
-    const pend = new Set(load<string[]>(K_TX_PENDIENTES, []));
-    setPendientes(pend);
-    metaRef.current = load<Record<string, string>>(K_TX_META, {});
-
-    // Carga desde la nube al abrir (cloud-source-of-truth): se omite si hay cambios locales sin
-    // confirmar todavía, para no pisarlos con una copia de Supabase más vieja (design.md, riesgo
-    // de la decisión 4), o si no hay conexión.
-    if (pend.size > 0 || !enLinea()) return;
-
-    let cancelado = false;
-    (async () => {
-      const accessToken = await getAccessToken();
-      if (!accessToken) return;
-      setCargandoDeNube(true);
-      try {
-        const res = await loadTx({ data: { accessToken } });
-        if (cancelado || !res.ok || res.data.length === 0) return;
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const mapped = (res.data as any[]).map((r) => ({
-          id: r.id,
-          fecha: r.fecha,
-          mes: r.mes,
-          tipo: r.tipo,
-          categoria: r.categoria,
-          descripcion: r.descripcion,
-          mensualidad: r.mensualidad,
-          moneda: r.moneda,
-          monto: Number(r.monto),
-          tasa: r.tasa != null ? Number(r.tasa) : null,
-          montoUsd: Number(r.monto_usd),
-          banco: r.banco,
-          revisar: r.revisar ?? "",
-        })) as Transaction[];
-        persist(mapped);
-        const meta: Record<string, string> = {};
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        for (const r of res.data as any[]) meta[r.id] = r.updated_at;
-        metaRef.current = meta;
-        save(K_TX_META, meta);
-      } finally {
-        if (!cancelado) setCargandoDeNube(false);
-      }
-    })();
+    aplicar([]);
+    meta.current = {};
+    if (!sesionId) return;
+    let vivo = true;
+    setCargando(true);
+    recargar("inicio")
+      .then((filas) => {
+        if (!vivo || !filas || !escribe) return;
+        // Lo que este equipo tenía guardado antes del cambio a nube directa y
+        // nunca llegó a la nube. No se sube solo: puede ser algo que otra
+        // persona ya borró a propósito. Se muestra y decide quien lo ve.
+        if (leerLocal<string>(K_TX_LEGADO_RESUELTO)) return;
+        const local = leerLocal<Transaction[]>(K_TX) ?? [];
+        const enNube = new Set(filas.map((r) => r.id as string));
+        const faltan = local.filter((t) => t && t.id && !enNube.has(t.id));
+        if (faltan.length) setHuerfanas(faltan);
+        else localStorage.setItem(K_TX_LEGADO_RESUELTO, "1");
+      })
+      .finally(() => vivo && setCargando(false));
     return () => {
-      cancelado = true;
+      vivo = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  const fechaSortKey = (t: Transaction) => {
-    const [d, m, y] = t.fecha.split("/");
-    return `${y}-${m}-${d}`;
+  }, [sesionId]);
+
+  // Ver lo que hacen los demás: se consulta la huella y solo si cambió se baja todo.
+  useRefresco(!!sesionId, async () => {
+    if (enVuelo.current > 0) return;
+    const accessToken = await getAccessToken();
+    if (!accessToken) return;
+    const h = await huellaTransacciones({ data: { accessToken } }).catch(() => null);
+    if (!h?.ok || h.huella === huella.current || enVuelo.current > 0) return;
+    await recargar();
+  });
+
+  /** Ejecuta una escritura; si falla, avisa y vuelve a mostrar lo que hay en la nube. */
+  const escribir = async (accion: (token: string) => Promise<string | null>) => {
+    if (!escribe) {
+      toast.error("Tu rol solo puede ver las transacciones.");
+      await recargar();
+      return;
+    }
+    enVuelo.current++;
+    try {
+      const token = await getAccessToken();
+      const error = token ? await accion(token).catch(() => "sin conexión") : "la sesión venció";
+      if (error) {
+        toast.error(`No se guardó: ${error}. Se muestra lo que hay en la nube.`, {
+          duration: 8000,
+        });
+        await recargar();
+      }
+    } finally {
+      enVuelo.current--;
+    }
   };
-  const persist = (next: Transaction[]) => {
-    next.sort((a, b) => fechaSortKey(a).localeCompare(fechaSortKey(b)));
-    setList(next);
-    save(K_TX, next);
+
+  const guardarFilas = (filas: Transaction[]) =>
+    escribir(async (accessToken) => {
+      if (!filas.length) return null;
+      const r = await syncTransactionsToSupabase({ data: { transactions: filas, accessToken } });
+      if (!r.ok) return r.error ?? "error";
+      Object.assign(meta.current, r.updatedAt ?? {});
+      return null;
+    });
+
+  const borrarFilas = (ids: string[]) =>
+    escribir(async (accessToken) => {
+      if (!ids.length) return null;
+      const r = await eliminarTransaccionesEnNube({ data: { ids, accessToken } });
+      if (!r.ok) return r.error;
+      for (const id of ids) delete meta.current[id];
+      return null;
+    });
+
+  /** Edición de UNA fila con bloqueo optimista: si otra persona la cambió antes, no se pisa. */
+  const guardarUna = (t: Transaction) =>
+    escribir(async (accessToken) => {
+      const esperado = meta.current[t.id];
+      if (!esperado) {
+        const r = await syncTransactionsToSupabase({ data: { transactions: [t], accessToken } });
+        if (!r.ok) return r.error ?? "error";
+        Object.assign(meta.current, r.updatedAt ?? {});
+        return null;
+      }
+      const r = await actualizarTransaccionEnNube({
+        data: { transaction: t, expectedUpdatedAt: esperado, accessToken },
+      });
+      if (r.ok) {
+        meta.current[t.id] = r.updatedAt;
+        return null;
+      }
+      if ("conflict" in r && r.conflict) {
+        return `"${t.descripcion || "esa transacción"}" la cambió otra persona hace un momento — revisa y repite tu cambio`;
+      }
+      return "error" in r ? r.error : "error";
+    });
+
+  const conOrdenNuevo = (base: Transaction[], nuevas: Transaction[]) => {
+    const max = new Map<string, number>();
+    for (const t of base) max.set(t.fecha, Math.max(max.get(t.fecha) ?? -1, t.orden ?? 0));
+    return nuevas.map((t) => {
+      const n = (max.get(t.fecha) ?? -1) + 1;
+      max.set(t.fecha, n);
+      return { ...t, orden: n };
+    });
   };
+
   return {
     list,
     append: (rows) => {
-      const withIds = rows.map((r) => ({
-        ...r,
-        id: nuevoId(),
-      }));
-      persist([...list, ...withIds]);
-      if (enLinea()) withIds.forEach((t) => void guardarEnNube(t));
-      else withIds.forEach((t) => marcarPendiente(t.id));
+      const base = listRef.current;
+      const nuevas = conOrdenNuevo(
+        base,
+        rows.map((r) => ({ ...r, id: nuevoId() })),
+      );
+      aplicar(ordenar([...base, ...nuevas]));
+      void guardarFilas(nuevas);
     },
     update: (id, field, value) => {
-      const next = list.map((r) => (r.id === id ? { ...r, [field]: value } : r));
-      persist(next);
-      const actualizado = next.find((r) => r.id === id);
-      if (!actualizado) return;
-      if (enLinea()) void guardarEnNube(actualizado);
-      else marcarPendiente(id);
+      let cambiada: Transaction | undefined;
+      const next = listRef.current.map((r) => {
+        if (r.id !== id) return r;
+        cambiada = { ...r, [field]: value };
+        return cambiada;
+      });
+      if (!cambiada) return;
+      aplicar(ordenar(next));
+      void guardarUna(cambiada);
     },
     replace: (id, transaction) => {
-      persist(list.map((r) => (r.id === id ? transaction : r)));
-      if (enLinea()) void guardarEnNube(transaction);
-      else marcarPendiente(id);
+      aplicar(ordenar(listRef.current.map((r) => (r.id === id ? transaction : r))));
+      void guardarUna(transaction);
     },
-    // Reemplazo masivo (cargar desde nube, restaurar de papelera): no dispara red fila por fila
-    // a propósito — ya es resultado de una operación de red o una decisión explícita de
-    // reemplazo total, no una edición puntual (design.md, decisión 3).
-    replaceAll: (rows) => persist([...rows]),
+    replaceAll: (rows) => {
+      const prev = new Map(listRef.current.map((t) => [t.id, t]));
+      const next = renumerarPorDia(rows);
+      const vivos = new Set(next.map((t) => t.id));
+      const cambiadas = next.filter((t) => {
+        const p = prev.get(t.id);
+        return !p || JSON.stringify(p) !== JSON.stringify(t);
+      });
+      const borradas = [...prev.keys()].filter((id) => !vivos.has(id));
+      aplicar(ordenar(next));
+      void guardarFilas(cambiadas);
+      void borrarFilas(borradas);
+    },
     remove: (id) => {
-      persist(list.filter((r) => r.id !== id));
-      if (enLinea()) void eliminarEnNube(id);
-      else marcarPendiente(id);
+      aplicar(listRef.current.filter((r) => r.id !== id));
+      void borrarFilas([id]);
     },
     removeMany: (ids) => {
-      persist(list.filter((r) => !ids.has(r.id)));
-      if (enLinea()) ids.forEach((id) => void eliminarEnNube(id));
-      else ids.forEach((id) => marcarPendiente(id));
+      aplicar(listRef.current.filter((r) => !ids.has(r.id)));
+      void borrarFilas([...ids]);
     },
     duplicateAfter: (id) => {
-      const idx = list.findIndex((r) => r.id === id);
-      if (idx === -1) return;
-      const orig = list[idx];
+      const arr = [...listRef.current];
+      const idx = arr.findIndex((r) => r.id === id);
+      const orig = arr[idx];
       if (!orig) return;
-      const copy = {
-        ...orig,
-        id: nuevoId(),
-      };
-      const next = [...list];
-      next.splice(idx + 1, 0, copy);
-      persist(next);
-      if (enLinea()) void guardarEnNube(copy);
-      else marcarPendiente(copy.id);
+      arr.splice(idx + 1, 0, { ...orig, id: nuevoId() });
+      const prev = new Map(listRef.current.map((t) => [t.id, t]));
+      const next = renumerarPorDia(arr);
+      const cambiadas = next.filter((t) => {
+        const p = prev.get(t.id);
+        return !p || p.orden !== t.orden;
+      });
+      aplicar(ordenar(next));
+      void guardarFilas(cambiadas);
     },
-    clear: () => persist([]),
-    pendientesDeSubir: pendientes.size,
-    limpiarPendientes,
-    conflictosSinGuardar: conflictos.size,
     cargandoDeNube,
+    huerfanasLocales: huerfanas,
+    resolverHuerfanas: (subir) => {
+      const filas = huerfanas;
+      setHuerfanas([]);
+      localStorage.setItem(K_TX_LEGADO_RESUELTO, "1");
+      if (!subir || !filas.length) return;
+      const nuevas = conOrdenNuevo(
+        listRef.current,
+        filas.map((t) => ({ ...t, revisar: t.revisar ?? "" })),
+      );
+      aplicar(ordenar([...listRef.current, ...nuevas]));
+      void guardarFilas(nuevas);
+    },
   };
 }
 
-// ==================== Tasas BCV (persistidas) ====================
+// ==================== Tasas BCV (nube) ====================
 
-export function useBcvRates(): {
+export function useBcvRates(rol?: string): {
   rates: BcvRates;
   /**
    * Vista derivada de solo la tasa dólar, en el formato de antes de este
@@ -670,11 +545,55 @@ export function useBcvRates(): {
   set: (isoDate: string, partial: { dolar?: number; euro?: number }) => void;
   clean: (predicate: (isoDate: string) => boolean) => void;
 } {
-  const [rates, setRates] = useState<BcvRates>(() =>
-    typeof window !== "undefined"
-      ? normalizeBcvRates(load<Record<string, unknown>>(K_BCV, {}))
-      : {},
-  );
+  const sesionId = useSesionId();
+  const [rates, setRates] = useState<BcvRates>({});
+  const escribe = puedeFinanzas(rol);
+
+  useEspejoNube<BcvRates>({
+    nombre: "Tasas BCV",
+    sesionId,
+    valor: rates,
+    // Quien no puede escribir conserva las tasas que bajó del BCV en esta
+    // sesión (la del día en el encabezado): si se le reemplazaran por las de
+    // la nube, volvería a pedirla al BCV en cada refresco.
+    aplicarRemoto: (remoto) => setRates((prev) => (escribe ? remoto : { ...prev, ...remoto })),
+    puedeGuardar: escribe,
+    cargar: async (accessToken) => {
+      const res = await loadBcvRatesFromSupabase({ data: { accessToken } });
+      return res.ok ? (res.data as BcvRates) : null;
+    },
+    guardar: async (anterior, nuevo, accessToken) => {
+      const cambiadas = Object.entries(nuevo)
+        .filter(([iso, r]) => JSON.stringify(anterior[iso]) !== JSON.stringify(r))
+        .filter(([, r]) => r.dolar != null || r.euro != null)
+        .map(([isoDate, r]) => ({
+          isoDate,
+          rate: r.dolar ?? null,
+          ...(r.euro != null ? { rateEuro: r.euro } : {}),
+        }));
+      const quitadas = Object.keys(anterior).filter((iso) => !(iso in nuevo));
+      if (cambiadas.length) {
+        const r = await syncBcvRatesToSupabase({ data: { rates: cambiadas, accessToken } });
+        if (!r.ok) return r.error ?? "error";
+      }
+      if (quitadas.length) {
+        const r = await eliminarTasasBcvEnNube({ data: { isoDates: quitadas, accessToken } });
+        if (!r.ok) return r.error;
+      }
+      return null;
+    },
+    // Las fechas que este equipo tenía y la nube no: se suben (son datos del
+    // BCV, no hay nada que alguien haya querido borrar).
+    primeraCarga: (remoto) => {
+      const local = normalizeBcvRates(leerLocal<Record<string, unknown>>(K_BCV) ?? {});
+      const faltan = Object.keys(local).filter((iso) => !(iso in remoto));
+      if (!faltan.length) return null;
+      const out = { ...remoto };
+      for (const iso of faltan) out[iso] = local[iso]!;
+      return out;
+    },
+  });
+
   const ratesDolar = useMemo(() => {
     const out: Record<string, number> = {};
     for (const [iso, entry] of Object.entries(rates)) {
@@ -701,16 +620,11 @@ export function useBcvRates(): {
         for (const [iso, entry] of Object.entries(next)) {
           merged[iso] = { ...merged[iso], ...entry };
         }
-        save(K_BCV, merged);
         return merged;
       });
     },
     set: (iso, partial) => {
-      setRates((prev) => {
-        const merged: BcvRates = { ...prev, [iso]: { ...prev[iso], ...partial } };
-        save(K_BCV, merged);
-        return merged;
-      });
+      setRates((prev) => ({ ...prev, [iso]: { ...prev[iso], ...partial } }));
     },
     clean: (predicate) => {
       setRates((prev) => {
@@ -718,7 +632,6 @@ export function useBcvRates(): {
         for (const [k, v] of Object.entries(prev)) {
           if (!predicate(k)) next[k] = v;
         }
-        save(K_BCV, next);
         return next;
       });
     },
