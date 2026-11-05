@@ -1,3 +1,4 @@
+import { personaDeDescripcion } from "@/lib/nombres";
 import { useEffect, useMemo, useState } from "react";
 import {
   firmaTransaccion,
@@ -173,12 +174,7 @@ function contiene(texto: string | undefined, busqueda: string): boolean {
 }
 
 function findStudentInDesc(desc: string, students: Student[]): Student | null {
-  const n = normalizeName(desc);
-  for (const s of students) {
-    const sn = normalizeName(s.nombre);
-    if (n.includes(sn)) return s;
-  }
-  return null;
+  return personaDeDescripcion(desc, students);
 }
 
 function normalizePhone(raw: string | undefined): string | null {

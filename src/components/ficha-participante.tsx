@@ -1,3 +1,4 @@
+import { personaDeDescripcion } from "@/lib/nombres";
 import { useMemo, useState } from "react";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -151,7 +152,11 @@ export function FichaParticipante({
     const vacio = { cuota: [] as Mov[], actividades: [] as Mov[] };
     if (!persona) return vacio;
 
-    const suyos = tx.filter((t) => mismaPersona(t.descripcion, persona.nombre));
+    // Misma regla que Solvencias (src/lib/nombres.ts): el pago es de esta persona
+    // si su nombre está en la descripción y no encaja mejor con otra integrante.
+    const suyos = tx.filter(
+      (t) => personaDeDescripcion(t.descripcion, students)?.nombre === persona.nombre,
+    );
     for (const t of suyos) {
       const grupo = grupoDeCategoria(t.categoria);
       if (grupo === "servicio" || grupo === "tecnica" || grupo === "prestamo") continue;

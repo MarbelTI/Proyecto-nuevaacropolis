@@ -1,3 +1,4 @@
+import { personaDeDescripcion, puntajeNombre } from "@/lib/nombres";
 import { useMemo, useState } from "react";
 import type { Student, Transaction } from "@/lib/lists-store";
 import type { AulaMeta, AttendanceRecord } from "@/lib/attendance-store";
@@ -518,12 +519,8 @@ function tokensDeNombre(s: string): string[] {
  * cualquier otro texto de más.
  */
 function nombreEnDescripcion(desc: string, nombreCompleto: string): boolean {
-  const nombre = tokensDeNombre(nombreCompleto);
-  if (!nombre.length) return false;
-  const palabrasDesc = new Set(tokensDeNombre(desc));
-  if (!palabrasDesc.has(nombre[0])) return false;
-  if (nombre.length === 1) return true;
-  return nombre.slice(1).some((t) => palabrasDesc.has(t));
+  // La regla vive en src/lib/nombres.ts, compartida con la Ficha del participante.
+  return puntajeNombre(desc, nombreCompleto) > 0;
 }
 
 function findStudentInDesc(desc: string, students: Student[]): Student | null {
@@ -1143,9 +1140,8 @@ export default function SolvenciasTab({
       // personas que comparten nombre y apellido, por ejemplo), no se le
       // abona a ninguno: mismo criterio que con el celador del aula, es
       // preferible un pago sin cuadrar que atribuido a la persona equivocada.
-      const candidatos = students.filter((s) => nombreEnDescripcion(t.descripcion, s.nombre));
-      if (candidatos.length !== 1) continue;
-      const s = candidatos[0];
+      const s = personaDeDescripcion(t.descripcion, students);
+      if (!s) continue;
       const arr = map.get(s.nombre) ?? [];
       arr.push({
         iso,
