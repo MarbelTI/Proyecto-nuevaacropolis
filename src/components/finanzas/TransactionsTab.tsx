@@ -1,3 +1,4 @@
+import { ImportarManual } from "@/components/finanzas/ImportarManual";
 import { personaDeDescripcion } from "@/lib/nombres";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -718,6 +719,9 @@ export function TransactionsTab({
   const enLinea = useEstaEnLinea();
   const moverAPapeleraFn = useServerFn(moverTransaccionAPapelera);
 
+  const [archivoManual, setArchivoManual] = useState<File | null>(null);
+  const nombresIntegrantes = useMemo(() => students.map((s) => s.nombre), [students]);
+
   /**
    * Copia la fila eliminada a la papelera compartida en la nube, para que
    * super_admin pueda verla y restaurarla desde cualquier equipo. El borrado
@@ -1147,6 +1151,24 @@ export function TransactionsTab({
           >
             <Calculator className="mr-1 h-4 w-4" /> Calculadora
           </Button>
+          {/* Planilla mensual de Manuela: se elige la hoja (el mes) en la ventana. */}
+          <input
+            type="file"
+            id="importManual"
+            accept=".xlsx"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              setArchivoManual(e.target.files?.[0] ?? null);
+              e.target.value = "";
+            }}
+          />
+          <ImportarManual
+            archivo={archivoManual}
+            onCerrar={() => setArchivoManual(null)}
+            tx={tx}
+            nombres={nombresIntegrantes}
+            onPapelera={(t) => void enviarAPapelera(t, "rango")}
+          />
           <input
             type="file"
             id="importExcel"
@@ -1353,6 +1375,13 @@ export function TransactionsTab({
                 onClick={() => document.getElementById("importExcel")?.click()}
               >
                 <Upload className="mr-2 h-4 w-4" /> Importar Excel
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={readOnly}
+                title={readOnly ? TITULO_SOLO_LECTURA : undefined}
+                onClick={() => document.getElementById("importManual")?.click()}
+              >
+                <Upload className="mr-2 h-4 w-4" /> Importar Manual
               </DropdownMenuItem>
               <DropdownMenuItem
                 disabled={readOnly}

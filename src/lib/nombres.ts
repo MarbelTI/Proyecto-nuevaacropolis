@@ -61,7 +61,11 @@ export function personaDeDescripcion<T extends { nombre: string }>(
   let max = 0;
   let empate = false;
   for (const p of personas) {
-    const s = puntajeNombre(descripcion, p.nombre);
+    const base = puntajeNombre(descripcion, p.nombre);
+    // Desempate: gana quien aparece con el nombre COMPLETO. "Carlos Jimenez ·
+    // …" es Carlos Jimenez, no Carlos Angel Jimenez (a quien le falta "Angel").
+    const completo = base > 0 && base === palabras(p.nombre).length;
+    const s = base * 2 + (completo ? 1 : 0);
     if (s > max) {
       max = s;
       mejor = p;

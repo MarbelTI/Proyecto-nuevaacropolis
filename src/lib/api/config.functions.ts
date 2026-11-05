@@ -16,6 +16,8 @@ const CLAVES_FINANZAS = [
   "plantillas_whatsapp",
   "prestamos_alias",
   "prestamos_descartes",
+  // Reglas de "Importar Manual" que nombran personas (no van en el código).
+  "importar_manual_reglas",
 ] as const;
 const CLAVES_ESTUDIO = ["aulas"] as const;
 const CLAVES = [...CLAVES_FINANZAS, ...CLAVES_ESTUDIO] as const;
