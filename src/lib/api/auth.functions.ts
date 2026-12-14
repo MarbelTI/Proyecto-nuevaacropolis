@@ -284,6 +284,67 @@ export const listarTodasLasCuentas = createServerFn({ method: "POST" })
     return { ok: true, data: (rows ?? []) as PerfilCompleto[] };
   });
 
+// ---------------- Contraseña temporal (solo super_admin) ----------------
+
+// Sin 0/O, 1/l/I: la clave se dicta o se copia a mano más de una vez.
+const LETRAS_CLAVE = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+
+/**
+ * Asigna una contraseña temporal a una cuenta aprobada y confirma su correo,
+ * sin enviar ningún mensaje. Es la salida cuando el correo no llega.
+ *
+ * Usa la clave `service_role`, que se salta RLS: por eso se lee aquí dentro y
+ * no en env.ts, y por eso la autorización se comprueba antes de tocarla. La
+ * clave generada se devuelve una sola vez; nunca se guarda ni se registra.
+ */
+export const asignarClaveTemporal = createServerFn({ method: "POST" })
+  .inputValidator(z.object({ userId: z.string().uuid(), accessToken: z.string().min(1) }))
+  .handler(async ({ data }) => {
+    const session = await getSessionUser(data.accessToken);
+    // "dev-bypass" no es una persona con sesión real: no puede cambiar claves.
+    if (!session || session.role !== "super_admin" || session.userId === "dev-bypass") {
+      return { ok: false as const, error: "No autorizado" };
+    }
+    if (data.userId === session.userId) {
+      return { ok: false as const, error: "No puedes ponerte una clave temporal a ti mismo" };
+    }
+    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !serviceKey) {
+      return { ok: false as const, error: "Falta SUPABASE_SERVICE_ROLE_KEY en el servidor" };
+    }
+
+    const { createClient } = await import("@supabase/supabase-js");
+    const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      global: { headers: { Authorization: `Bearer ${data.accessToken}` } },
+    });
+    const { data: perfil, error: errorPerfil } = await supabase
+      .from("profiles")
+      .select("email, aprobado")
+      .eq("id", data.userId)
+      .maybeSingle();
+    if (errorPerfil) return { ok: false as const, error: errorPerfil.message };
+    if (!perfil?.aprobado) {
+      return { ok: false as const, error: "Primero hay que habilitar esa cuenta" };
+    }
+
+    const { randomInt } = await import("node:crypto");
+    const clave = Array.from({ length: 4 }, () =>
+      Array.from({ length: 4 }, () => LETRAS_CLAVE[randomInt(LETRAS_CLAVE.length)]).join(""),
+    ).join("-");
+
+    const admin = createClient(SUPABASE_URL, serviceKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    const { error } = await admin.auth.admin.updateUserById(data.userId, {
+      password: clave,
+      email_confirm: true,
+    });
+    if (error) return { ok: false as const, error: error.message };
+
+    await registrarActividad(supabase, session, "cuenta:clave_temporal", perfil.email);
+    return { ok: true as const, email: perfil.email as string, clave };
+  });
+
 // ---------------- Inicio de sesión (para "última conexión" y el registro) ----------------
 
 /**

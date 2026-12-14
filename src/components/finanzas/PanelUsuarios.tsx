@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import {
+  asignarClaveTemporal,
   listarCuentasPendientes,
   listarTodasLasCuentas,
   resolverCuentaPendiente,
@@ -29,7 +30,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Loader2, ShieldCheck, Users, Mail, Trash2, History } from "lucide-react";
+import { Loader2, ShieldCheck, Users, Mail, Trash2, History, KeyRound } from "lucide-react";
 import { toast } from "sonner";
 
 const ROLES: { value: Exclude<UserRole, "pendiente" | "unknown">; label: string }[] = [
@@ -71,6 +72,9 @@ export function PanelUsuarios({
   const [pendientes, setPendientes] = useState<PerfilPendiente[]>([]);
   const [cuentas, setCuentas] = useState<PerfilCompleto[]>([]);
   const [roles, setRoles] = useState<Record<string, string>>({});
+  /** Se muestra una sola vez: al cerrar el panel se pierde. */
+  const [claveTemporal, setClaveTemporal] = useState<{ email: string; clave: string } | null>(null);
+  const [asignandoClave, setAsignandoClave] = useState(false);
 
   const [cargandoActividad, setCargandoActividad] = useState(false);
   const [actividad, setActividad] = useState<ActivityLogRow[]>([]);
@@ -84,6 +88,7 @@ export function PanelUsuarios({
   const listarPendientesFn = useServerFn(listarCuentasPendientes);
   const listarCuentasFn = useServerFn(listarTodasLasCuentas);
   const resolverFn = useServerFn(resolverCuentaPendiente);
+  const asignarClaveFn = useServerFn(asignarClaveTemporal);
   const listarActividadFn = useServerFn(listarActividad);
   const listarPapeleraFn = useServerFn(listarPapelera);
   const restaurarFn = useServerFn(restaurarDePapelera);
@@ -160,6 +165,37 @@ export function PanelUsuarios({
     else toast.success(`Enlace de restablecer contraseña enviado a ${email}`);
   };
 
+  const ponerClaveTemporal = async (c: PerfilCompleto) => {
+    if (!confirm(`¿Poner una contraseña temporal a ${c.email}? La que usa ahora dejará de servir.`))
+      return;
+    setAsignandoClave(true);
+    setClaveTemporal(null);
+    try {
+      const accessToken = await getAccessToken();
+      const res = await asignarClaveFn({
+        data: { userId: c.id, accessToken: accessToken ?? "" },
+      });
+      if (!res.ok) {
+        toast.error(res.error);
+        return;
+      }
+      setClaveTemporal({ email: res.email, clave: res.clave });
+    } catch {
+      toast.error("No se pudo asignar la contraseña temporal");
+    } finally {
+      setAsignandoClave(false);
+    }
+  };
+
+  const copiarClave = async (clave: string) => {
+    try {
+      await navigator.clipboard.writeText(clave);
+      toast.success("Contraseña copiada");
+    } catch {
+      toast.error("No se pudo copiar; selecciónala a mano");
+    }
+  };
+
   /**
    * Restaurar usa `replaceAll`, no `append`: `append` le asigna un `id`
    * nuevo a cada fila (ver `useTransactions()` en lists-store.ts), y aquí
@@ -210,7 +246,13 @@ export function PanelUsuarios({
         )}
       </button>
 
-      <Dialog open={open} onOpenChange={setOpen}>
+      <Dialog
+        open={open}
+        onOpenChange={(v) => {
+          setOpen(v);
+          if (!v) setClaveTemporal(null);
+        }}
+      >
         <DialogContent className="max-w-3xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -282,6 +324,23 @@ export function PanelUsuarios({
                     </div>
                   )}
 
+                  {claveTemporal && (
+                    <Card className="flex flex-wrap items-center gap-2 border-primary p-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs text-muted-foreground">
+                          Contraseña temporal de {claveTemporal.email}. Cópiala ahora: no se vuelve
+                          a mostrar.
+                        </p>
+                        <p className="select-all font-mono text-base font-semibold">
+                          {claveTemporal.clave}
+                        </p>
+                      </div>
+                      <Button size="sm" onClick={() => copiarClave(claveTemporal.clave)}>
+                        Copiar
+                      </Button>
+                    </Card>
+                  )}
+
                   <p className="text-xs font-medium text-muted-foreground">Todas las cuentas</p>
                   {cuentas
                     .filter((c) => c.aprobado)
@@ -301,6 +360,16 @@ export function PanelUsuarios({
                         >
                           <Mail className="mr-1.5 h-3.5 w-3.5" />
                           Enviar enlace
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={asignandoClave}
+                          onClick={() => ponerClaveTemporal(c)}
+                          title="Sin correo: el sistema crea una clave y tú se la pasas"
+                        >
+                          <KeyRound className="mr-1.5 h-3.5 w-3.5" />
+                          Contraseña temporal
                         </Button>
                       </Card>
                     ))}
